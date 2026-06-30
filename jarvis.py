@@ -119,7 +119,7 @@ PORCUPINE_KEYWORD_PATH = os.getenv("PORCUPINE_KEYWORD_PATH", "").strip()
 SAMPLE_RATE = 16000          # whisper.cpp + Porcupine both expect 16 kHz mono
 RECORD_CHUNK = 512           # frames per read
 SILENCE_THRESHOLD = int(os.getenv("SILENCE_THRESHOLD", "500"))  # RMS below this = quiet
-SILENCE_DURATION = 1.5       # seconds of silence that ends a recording
+SILENCE_DURATION = float(os.getenv("SILENCE_DURATION", "0.6"))  # seconds of silence that ends a recording
 MAX_RECORD_SECONDS = 15      # hard cap so we never record forever
 
 SYSTEM_PROMPT = (
@@ -512,7 +512,8 @@ def speak(text: str) -> None:
 
 def _speak_elevenlabs(text: str) -> None:
     import requests
-    url = f"https://api.elevenlabs.io/v1/text-to-speech/{ELEVENLABS_VOICE_ID}"
+    # /stream endpoint starts sending audio before the full clip is generated.
+    url = f"https://api.elevenlabs.io/v1/text-to-speech/{ELEVENLABS_VOICE_ID}/stream"
     headers = {
         "xi-api-key": ELEVENLABS_API_KEY,
         "Content-Type": "application/json",
@@ -523,16 +524,22 @@ def _speak_elevenlabs(text: str) -> None:
         "model_id": "eleven_turbo_v2_5",
         "voice_settings": {"stability": 0.5, "similarity_boost": 0.75, "style": 0.0},
     }
-    resp = requests.post(url, headers=headers, json=payload, timeout=60)
+    resp = requests.post(url, headers=headers, json=payload, timeout=60, stream=True)
     resp.raise_for_status()
-    with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as f:
-        f.write(resp.content)
-        path = f.name
+
+    # Write to a named FIFO so afplay can start playing the first frames
+    # while the rest of the audio is still arriving over the network.
+    fifo_path = os.path.join(tempfile.gettempdir(), f"jarvis_tts_{os.getpid()}.mp3")
+    os.mkfifo(fifo_path)
     try:
-        subprocess.run(["afplay", path], check=False)
+        afplay = subprocess.Popen(["afplay", fifo_path])
+        with open(fifo_path, "wb") as fifo:
+            for chunk in resp.iter_content(chunk_size=4096):
+                fifo.write(chunk)
+        afplay.wait()
     finally:
         try:
-            os.remove(path)
+            os.remove(fifo_path)
         except OSError:
             pass
 
@@ -689,13 +696,15 @@ def play_spotify(query: str, target: str = "laptop") -> None:
         sp.start_playback(device_id=dev["id"])
     except Exception as exc:
         log("WARN", f"Spotipy failed ({exc}), falling back to AppleScript")
-        subprocess.run(["open", "-a", "Spotify"], check=False)
-        time.sleep(1.5)
-        if query:
-            encoded = query.replace(" ", "%20")
-            subprocess.run(["open", f"spotify:search:{encoded}"], check=False)
-            time.sleep(2.0)
-        _run_applescript('tell application "Spotify" to play')
+        _query = query  # capture for closure
+        def _applescript_play():
+            subprocess.run(["open", "-a", "Spotify"], check=False)
+            time.sleep(1.5)
+            if _query:
+                subprocess.run(["open", f"spotify:search:{urllib.parse.quote(_query)}"], check=False)
+                time.sleep(2.0)
+            _run_applescript('tell application "Spotify" to play')
+        threading.Thread(target=_applescript_play, daemon=True).start()
 
 
 def web_search(query: str) -> None:
@@ -939,7 +948,7 @@ def handle_tasks_intent(transcript: str) -> str | None:
     if tasks_tool is None:
         return None
     t = transcript.lower().strip().rstrip(".!?")
-    task_words = ("task", "tasks", "reminder", "reminders", "to do", "to-do", "todo")
+    task_words = ("task", "tasks", "remind", "reminder", "reminders", "to do", "to-do", "todo")
     if not any(w in t for w in task_words):
         return None
     try:
@@ -1233,9 +1242,10 @@ def handle_command(command: str, whisper: WhisperModel, pa: pyaudio.PyAudio, pcm
         speak(action)
         return
 
-    # Stage 2: Groq function calling — fast 8b router handles ambiguous commands
+    # Stage 2: Groq tool router — always runs when a key is available so that
+    # action commands are caught even when BRAIN is claude/gemini/ollama.
     context = time_context(command)
-    if BRAIN == "groq":
+    if GROQ_API_KEY:
         result = groq_route(command, extra_context=context)
         if result is not None:
             remember("user", command)
