@@ -1,0 +1,19 @@
+# Secrets and credentials — never commit these
+.env
+token.json
+credentials.json
+.spotify_token_cache
+voice_profile.npy
+*.ppn
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+*.egg-info/
+dist/
+build/
+
+# macOS
+.DS_Store

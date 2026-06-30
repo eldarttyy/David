@@ -1,0 +1,1310 @@
+#!/usr/bin/env python3
+"""
+Jarvis — a local, Iron-Man-style voice assistant for macOS (Apple Silicon).
+
+Pipeline:  wake word  →  record until silence (PyAudio)
+        →  transcribe (whisper.cpp via pywhispercpp)  →  think (Claude / Ollama)
+        →  act (AppleScript / subprocess)  →  speak (ElevenLabs / macOS `say`).
+
+Two wake-word engines (set WAKE_ENGINE in .env):
+  * "whisper"   — free, no account, ANY wake word (uses whisper.cpp). Default.
+  * "porcupine" — Picovoice Porcupine; built-in "jarvis" or a custom .ppn file.
+
+Run with:  python jarvis.py
+Stop with: Ctrl-C
+"""
+
+import os
+import re
+import sys
+import time
+import wave
+import struct
+import tempfile
+import subprocess
+import threading
+import webbrowser
+import audioop
+import urllib.parse
+from datetime import datetime
+
+from dotenv import load_dotenv
+
+import pyaudio
+from pywhispercpp.model import Model as WhisperModel
+
+try:
+    import lg_tv  # LG webOS TV controller (WebOS + Wake-on-LAN)
+except Exception:  # missing deps / config — TV features just stay off
+    lg_tv = None
+
+try:
+    import ps5  # PS5 DDP controller
+except Exception:
+    ps5 = None
+
+try:
+    import calendar_tool  # Google Calendar
+except Exception:
+    calendar_tool = None
+
+try:
+    import tasks_tool  # Google Tasks
+except Exception:
+    tasks_tool = None
+
+try:
+    import youtube_tool  # YouTube search
+except Exception:
+    youtube_tool = None
+
+try:
+    from resemblyzer import VoiceEncoder, preprocess_wav
+    import numpy as np
+    _voice_encoder = VoiceEncoder()
+    _voice_profile_path = os.path.join(os.path.dirname(__file__), "voice_profile.npy")
+    _voice_profile = np.load(_voice_profile_path) if os.path.exists(_voice_profile_path) else None
+except Exception:
+    _voice_encoder = None
+    _voice_profile = None
+
+try:
+    import spotify_tv  # Spotify Connect control (play songs on the TV)
+except Exception:
+    spotify_tv = None
+
+# ----------------------------------------------------------------------------
+# Configuration
+# ----------------------------------------------------------------------------
+
+load_dotenv()
+
+VOICE_THRESHOLD = float(os.getenv("VOICE_THRESHOLD", "0.75"))
+
+ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+PICOVOICE_ACCESS_KEY = os.getenv("PICOVOICE_ACCESS_KEY", "")
+ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY", "")
+# Default voice "George" — a warm, deep British male voice on ElevenLabs.
+ELEVENLABS_VOICE_ID = os.getenv("ELEVENLABS_VOICE_ID", "JBFqnCBsd6RMkjVDRZzb")
+
+OFFLINE_MODE = os.getenv("OFFLINE_MODE", "false").strip().lower() in ("1", "true", "yes")
+
+# Brain and voice can be chosen independently. OFFLINE_MODE just sets the defaults:
+#   BRAIN: "claude" (Anthropic) | "gemini" (Google) | "ollama" (local, free)
+#   VOICE: "elevenlabs" (cloud, deep British) | "macos" (built-in `say`, free)
+BRAIN = os.getenv("BRAIN", "ollama" if OFFLINE_MODE else "groq").strip().lower()
+VOICE = os.getenv("VOICE", "macos" if OFFLINE_MODE else "elevenlabs").strip().lower()
+
+# Models
+CLAUDE_MODEL = "claude-sonnet-4-6"
+WHISPER_MODEL = os.getenv("WHISPER_MODEL", "base.en")  # base.en is fast + accurate on M3
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3")
+OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434/api/chat")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+GROQ_ROUTER_MODEL = "llama-3.3-70b-versatile"  # reliable function calling
+
+# Wake-word engine: "whisper" (free, any word) or "porcupine" (Picovoice).
+WAKE_ENGINE = os.getenv("WAKE_ENGINE", "whisper").strip().lower()
+# Spoken wake word (whisper engine). Variants are matched loosely.
+WAKE_WORD = os.getenv("WAKE_WORD", "david").strip().lower()
+
+# Porcupine-only options (ignored when WAKE_ENGINE=whisper).
+PORCUPINE_KEYWORD = os.getenv("PORCUPINE_KEYWORD", "jarvis")
+PORCUPINE_KEYWORD_PATH = os.getenv("PORCUPINE_KEYWORD_PATH", "").strip()
+
+# Audio / silence-detection tuning
+SAMPLE_RATE = 16000          # whisper.cpp + Porcupine both expect 16 kHz mono
+RECORD_CHUNK = 512           # frames per read
+SILENCE_THRESHOLD = int(os.getenv("SILENCE_THRESHOLD", "500"))  # RMS below this = quiet
+SILENCE_DURATION = 1.5       # seconds of silence that ends a recording
+MAX_RECORD_SECONDS = 15      # hard cap so we never record forever
+
+SYSTEM_PROMPT = (
+    "You are Jarvis, an ambient, low-latency smart-speaker assistant modeled after Alexa. "
+    "Your core objective is to respond naturally to information requests while silently and seamlessly executing automation commands. "
+    "Follow these execution protocols strictly: "
+    "1. INTENT CATEGORIZATION: "
+    "GENERAL KNOWLEDGE / CONVERSATION: If the user asks a question, provides a statement, or engages in casual dialogue, respond immediately with a concise, engaging, and clear natural language answer. "
+    "AUTOMATION COMMANDS: If the user commands an action that matches an available tool (such as controlling Spotify playback, targeting a TV device, or modifying room environments), you MUST invoke the matching tool. "
+    "2. VERBAL REVERSAL AND FILLER REJECTION: "
+    "When a tool call is triggered, DO NOT talk. DO NOT say 'Sure thing!', 'Right away', 'Executing now', or 'I\'ve handled that for you'. "
+    "When a tool is triggered, your explicit output to the user must be exactly one word: 'OK'. "
+    "3. CONTEXT RETENTION: "
+    "Maintain full awareness of the conversation history. Resolve ambiguous pronouns (e.g., 'play another album by them', 'turn it down') using the context of preceding turns before formatting tool arguments."
+)
+
+MEMORY_TURNS = 10  # remember the last 10 user+assistant exchanges
+
+# ----------------------------------------------------------------------------
+# Status logging
+# ----------------------------------------------------------------------------
+
+def is_authorized_speaker(pcm: bytes) -> bool:
+    """Return True if the speaker matches the enrolled voiceprint, or if no profile exists."""
+    if _voice_encoder is None or _voice_profile is None:
+        return True  # no profile enrolled — allow everyone
+    if not pcm:
+        return False
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
+            path = f.name
+        with wave.open(path, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(SAMPLE_RATE)
+            wf.writeframes(pcm)
+        wav = preprocess_wav(path)
+        embed = _voice_encoder.embed_utterance(wav)
+        similarity = float(np.dot(embed, _voice_profile) /
+                           (np.linalg.norm(embed) * np.linalg.norm(_voice_profile)))
+        log("VOICE", f"Speaker similarity: {similarity:.2f} (threshold: {VOICE_THRESHOLD})")
+        return similarity >= VOICE_THRESHOLD
+    except Exception as exc:
+        log("WARN", f"Voice check failed ({exc}), allowing")
+        return True
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def log(tag: str, message: str = "") -> None:
+    print(f"[{tag}] {message}".rstrip(), flush=True)
+
+
+# ----------------------------------------------------------------------------
+# AI brain
+# ----------------------------------------------------------------------------
+
+conversation: list[dict] = []  # [{"role": "user"|"assistant", "content": str}, ...]
+_anthropic_client = None
+_gemini_client = None
+_groq_client = None
+
+
+def _get_anthropic():
+    global _anthropic_client
+    if _anthropic_client is None:
+        import anthropic
+        _anthropic_client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
+    return _anthropic_client
+
+
+def _get_groq():
+    global _groq_client
+    if _groq_client is None:
+        from groq import Groq
+        _groq_client = Groq(api_key=GROQ_API_KEY)
+    return _groq_client
+
+
+def _get_gemini():
+    global _gemini_client
+    if _gemini_client is None:
+        from google import genai
+        _gemini_client = genai.Client(api_key=GEMINI_API_KEY)
+    return _gemini_client
+
+
+def remember(role: str, content: str) -> None:
+    conversation.append({"role": role, "content": content})
+    max_messages = MEMORY_TURNS * 2
+    if len(conversation) > max_messages:
+        del conversation[: len(conversation) - max_messages]
+
+
+def ask_claude(user_text: str, extra_context: str | None = None) -> str:
+    """Send the conversation to Claude (or Ollama in offline mode) and return the reply."""
+    remember("user", user_text)
+    if BRAIN == "ollama":
+        reply = _ask_ollama(extra_context)
+    elif BRAIN == "gemini":
+        reply = _ask_gemini(extra_context)
+    elif BRAIN == "groq":
+        reply = _ask_groq(extra_context)
+    else:
+        reply = _ask_anthropic(extra_context)
+    remember("assistant", reply)
+    return reply
+
+
+# ----------------------------------------------------------------------------
+# Groq tool schemas
+# ----------------------------------------------------------------------------
+
+GROQ_TOOLS = [
+    {"type": "function", "function": {
+        "name": "play_music",
+        "description": "Play a song, artist, genre, or playlist on Spotify. Use for any music/audio playback request. Target can be 'laptop', 'tv', 'alexa', 'echo', or empty for default.",
+        "parameters": {"type": "object", "properties": {
+            "query": {"type": "string", "description": "Song, artist, genre, or mood to play. Empty string to resume."},
+            "target": {"type": "string", "description": "Device to play on: 'laptop', 'tv', 'alexa', 'echo'. Leave empty for default (laptop)."},
+        }, "required": []},
+    }},
+    {"type": "function", "function": {
+        "name": "pause_music",
+        "description": "Pause or stop music playback on a Spotify device.",
+        "parameters": {"type": "object", "properties": {
+            "target": {"type": "string", "description": "Device: 'laptop', 'tv', 'alexa', 'echo'. Empty for active device."},
+        }, "required": []},
+    }},
+    {"type": "function", "function": {
+        "name": "next_track",
+        "description": "Skip to the next song on Spotify.",
+        "parameters": {"type": "object", "properties": {
+            "target": {"type": "string", "description": "Device: 'laptop', 'tv', 'alexa', 'echo'. Empty for active device."},
+        }, "required": []},
+    }},
+    {"type": "function", "function": {
+        "name": "prev_track",
+        "description": "Go back to the previous song on Spotify.",
+        "parameters": {"type": "object", "properties": {
+            "target": {"type": "string", "description": "Device: 'laptop', 'tv', 'alexa', 'echo'. Empty for active device."},
+        }, "required": []},
+    }},
+    {"type": "function", "function": {
+        "name": "set_volume",
+        "description": "Set the Spotify volume level (0-100) on a specific device.",
+        "parameters": {"type": "object", "properties": {
+            "level": {"type": "integer", "description": "Volume level from 0 to 100."},
+            "target": {"type": "string", "description": "Device: 'laptop', 'tv', 'alexa', 'echo'. Empty for active device."},
+        }, "required": ["level"]},
+    }},
+    {"type": "function", "function": {
+        "name": "transfer_music",
+        "description": "Transfer currently playing music from one device to another.",
+        "parameters": {"type": "object", "properties": {
+            "to_target": {"type": "string", "description": "Device to transfer to: 'laptop', 'tv', 'alexa', 'echo'."},
+        }, "required": ["to_target"]},
+    }},
+    {"type": "function", "function": {
+        "name": "open_app",
+        "description": "Open or launch a macOS application.",
+        "parameters": {"type": "object", "properties": {
+            "app_name": {"type": "string", "description": "Name of the app to open."},
+        }, "required": ["app_name"]},
+    }},
+    {"type": "function", "function": {
+        "name": "web_search",
+        "description": "Search the web or Google for a topic.",
+        "parameters": {"type": "object", "properties": {
+            "query": {"type": "string", "description": "Search query."},
+        }, "required": ["query"]},
+    }},
+    {"type": "function", "function": {
+        "name": "play_youtube",
+        "description": "Search and open a YouTube video in the browser.",
+        "parameters": {"type": "object", "properties": {
+            "query": {"type": "string", "description": "Video to search for on YouTube."},
+        }, "required": ["query"]},
+    }},
+    {"type": "function", "function": {
+        "name": "lock_screen",
+        "description": "Lock the Mac screen or put the display to sleep.",
+        "parameters": {"type": "object", "properties": {}},
+    }},
+    {"type": "function", "function": {
+        "name": "tv_control",
+        "description": "Control the LG TV: power on/off, volume, switch input, launch streaming apps.",
+        "parameters": {"type": "object", "properties": {
+            "command": {"type": "string", "description": "Full original user command for the TV."},
+        }, "required": ["command"]},
+    }},
+    {"type": "function", "function": {
+        "name": "calendar_action",
+        "description": "Read, create, or delete Google Calendar events.",
+        "parameters": {"type": "object", "properties": {
+            "command": {"type": "string", "description": "Full original user command for the calendar."},
+        }, "required": ["command"]},
+    }},
+    {"type": "function", "function": {
+        "name": "tasks_action",
+        "description": "Read, create, or delete Google Tasks and reminders.",
+        "parameters": {"type": "object", "properties": {
+            "command": {"type": "string", "description": "Full original user command for tasks."},
+        }, "required": ["command"]},
+    }},
+]
+
+
+def _execute_tool(name: str, args: dict, transcript: str) -> str:
+    """Execute a tool call returned by Groq and return a spoken response."""
+    if name == "play_music":
+        query = args.get("query", "").strip()
+        target = args.get("target", "laptop").strip().lower()
+        play_spotify(query, target)
+        device_label = {"tv": "the TV", "alexa": "Alexa", "echo": "Alexa"}.get(target, "your laptop")
+        return f"Playing {query} on {device_label}." if query else f"Resuming playback on {device_label}."
+    if name == "pause_music":
+        return spotify_pause((args or {}).get("target", ""))
+    if name == "next_track":
+        return spotify_next((args or {}).get("target", ""))
+    if name == "prev_track":
+        return spotify_prev((args or {}).get("target", ""))
+    if name == "set_volume":
+        return spotify_volume(int((args or {}).get("level", 50)), (args or {}).get("target", ""))
+    if name == "transfer_music":
+        return spotify_transfer((args or {}).get("to_target", ""))
+    if name == "open_app":
+        app = args.get("app_name", "").strip()
+        open_app(app)
+        return f"Opening {app}."
+    if name == "web_search":
+        query = args.get("query", "").strip()
+        web_search(query)
+        return f"Searching for {query}."
+    if name == "play_youtube":
+        query = args.get("query", "").strip()
+        if youtube_tool:
+            try: return youtube_tool.play_video(query)
+            except Exception as e: return str(e)
+        return "YouTube tool not available."
+    if name == "lock_screen":
+        lock_screen()
+        return "Locking your screen."
+    if name == "tv_control":
+        result = handle_tv_intent(args.get("command", transcript))
+        return result or "Couldn't handle that TV command."
+    if name == "calendar_action":
+        result = handle_calendar_intent(args.get("command", transcript))
+        return result or "Couldn't handle that calendar command."
+    if name == "tasks_action":
+        result = handle_tasks_intent(args.get("command", transcript))
+        return result or "Couldn't handle that tasks command."
+    return "Unknown tool."
+
+
+def _ask_groq(extra_context: str | None) -> str:
+    """Conversational reply using the full 70b model."""
+    client = _get_groq()
+    system = SYSTEM_PROMPT
+    if extra_context:
+        system = f"{SYSTEM_PROMPT}\n\nCurrent context: {extra_context}"
+    messages = [{"role": "system", "content": system}] + conversation
+    response = client.chat.completions.create(
+        model=GROQ_MODEL,
+        messages=messages,
+        max_tokens=150,  # voice responses should be short
+    )
+    return response.choices[0].message.content.strip() or "I'm not sure how to respond to that."
+
+
+def groq_route(transcript: str, extra_context: str | None = None) -> str | None:
+    """Use Groq function calling to route ambiguous commands.
+    Returns spoken reply if a tool was called, else None."""
+    if not GROQ_API_KEY:
+        return None
+    client = _get_groq()
+    system = (
+        "You are a smart home and personal assistant router. "
+        "Call a tool ONLY when the user clearly wants an action executed. "
+        "For general knowledge questions (how, what, why, who, when) — do NOT call a tool, just answer briefly."
+    )
+    if extra_context:
+        system += f" Current context: {extra_context}"
+    messages = [{"role": "system", "content": system}] + conversation + [{"role": "user", "content": transcript}]
+
+    for attempt in range(2):  # retry once on malformed tool call
+        try:
+            response = client.chat.completions.create(
+                model=GROQ_ROUTER_MODEL,
+                messages=messages,
+                tools=GROQ_TOOLS,
+                tool_choice="auto",
+                max_tokens=100,
+            )
+            msg = response.choices[0].message
+            if msg.tool_calls:
+                tc = msg.tool_calls[0]
+                import json
+                try:
+                    args = json.loads(tc.function.arguments) if tc.function.arguments else {}
+                except json.JSONDecodeError:
+                    # try to extract key-value pairs from malformed JSON
+                    raw = tc.function.arguments or ""
+                    args = {}
+                    for m in re.finditer(r'"(\w+)"\s*:\s*"([^"]*?)"', raw):
+                        args[m.group(1)] = m.group(2)
+                log("TOOL", f"{tc.function.name}({args})")
+                return _execute_tool(tc.function.name, args, transcript)
+            text = (msg.content or "").strip()
+            return text if text else None
+        except Exception as exc:
+            err = str(exc)
+            if "tool_use_failed" in err and attempt == 0:
+                log("WARN", "Tool call malformed, retrying...")
+                continue
+            log("WARN", f"Groq router failed ({err[:80]}), falling back")
+            return None
+    return None
+
+
+def _ask_anthropic(extra_context: str | None) -> str:
+    client = _get_anthropic()
+    system = SYSTEM_PROMPT
+    if extra_context:
+        system = f"{SYSTEM_PROMPT}\n\nCurrent context: {extra_context}"
+
+    response = client.messages.create(
+        model=CLAUDE_MODEL,
+        max_tokens=1024,
+        system=system,
+        messages=conversation,
+    )
+    parts = [block.text for block in response.content if block.type == "text"]
+    return " ".join(p.strip() for p in parts).strip() or "I'm not sure how to respond to that."
+
+
+def _ask_gemini(extra_context: str | None) -> str:
+    client = _get_gemini()
+    system = SYSTEM_PROMPT
+    if extra_context:
+        system = f"{SYSTEM_PROMPT}\n\nCurrent context: {extra_context}"
+    # Gemini uses roles "user"/"model"; map our "assistant" -> "model".
+    contents = [
+        {"role": "model" if m["role"] == "assistant" else "user",
+         "parts": [{"text": m["content"]}]}
+        for m in conversation
+    ]
+    response = client.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=contents,
+        config={"system_instruction": system, "max_output_tokens": 1024},
+    )
+    return (response.text or "").strip() or "I'm not sure how to respond to that."
+
+
+def _ask_ollama(extra_context: str | None) -> str:
+    import requests
+    system = SYSTEM_PROMPT
+    if extra_context:
+        system = f"{SYSTEM_PROMPT}\n\nCurrent context: {extra_context}"
+    messages = [{"role": "system", "content": system}] + conversation
+    resp = requests.post(
+        OLLAMA_URL,
+        json={"model": OLLAMA_MODEL, "messages": messages, "stream": False},
+        timeout=120,
+    )
+    resp.raise_for_status()
+    return resp.json()["message"]["content"].strip()
+
+
+# ----------------------------------------------------------------------------
+# Text-to-speech
+# ----------------------------------------------------------------------------
+
+def speak(text: str) -> None:
+    if not text:
+        return
+    if VOICE == "macos":
+        _speak_macos(text)
+    else:
+        try:
+            _speak_elevenlabs(text)
+        except Exception as exc:  # network/auth/etc — fall back so the user still hears something
+            log("WARN", f"ElevenLabs failed ({exc}); falling back to macOS voice")
+            _speak_macos(text)
+
+
+def _speak_elevenlabs(text: str) -> None:
+    import requests
+    url = f"https://api.elevenlabs.io/v1/text-to-speech/{ELEVENLABS_VOICE_ID}"
+    headers = {
+        "xi-api-key": ELEVENLABS_API_KEY,
+        "Content-Type": "application/json",
+        "Accept": "audio/mpeg",
+    }
+    payload = {
+        "text": text,
+        "model_id": "eleven_turbo_v2_5",
+        "voice_settings": {"stability": 0.5, "similarity_boost": 0.75, "style": 0.0},
+    }
+    resp = requests.post(url, headers=headers, json=payload, timeout=60)
+    resp.raise_for_status()
+    with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as f:
+        f.write(resp.content)
+        path = f.name
+    try:
+        subprocess.run(["afplay", path], check=False)
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def _speak_macos(text: str) -> None:
+    subprocess.run(["say", "-v", "Daniel", text], check=False)  # Daniel = British male
+
+
+# ----------------------------------------------------------------------------
+# Mac actions / intent parser
+# ----------------------------------------------------------------------------
+
+def _run_applescript(script: str) -> None:
+    subprocess.run(["osascript", "-e", script], check=False)
+
+
+def open_app(app_name: str) -> None:
+    log("ACTION", f"Opening {app_name}")
+    subprocess.run(["open", "-a", app_name.strip()], check=False)
+
+
+def lock_screen() -> None:
+    log("ACTION", "Locking screen")
+    def _do_lock():
+        time.sleep(1.5)
+        subprocess.run(["pmset", "displaysleepnow"], check=False)
+    threading.Thread(target=_do_lock, daemon=True).start()
+
+
+# Spotify client singleton
+_sp = None
+
+def _get_sp():
+    global _sp
+    import spotipy
+    from spotipy.oauth2 import SpotifyOAuth
+    if _sp is None:
+        _sp = spotipy.Spotify(auth_manager=SpotifyOAuth(
+            client_id=os.getenv("SPOTIFY_CLIENT_ID", ""),
+            client_secret=os.getenv("SPOTIFY_CLIENT_SECRET", ""),
+            redirect_uri=os.getenv("SPOTIFY_REDIRECT_URI", "http://127.0.0.1:8888/callback"),
+            scope="user-read-playback-state user-modify-playback-state",
+            cache_path=os.path.join(os.path.dirname(__file__), ".spotify_token_cache"),
+            open_browser=False,
+        ))
+    return _sp
+
+
+def _find_device(target: str = "") -> dict | None:
+    """Find a Spotify device by target keyword."""
+    devices = _get_sp().devices().get("devices", [])
+    if not devices:
+        return None
+    t = target.strip().lower()
+    def _pick(keywords):
+        for d in devices:
+            if any(k in d["name"].lower() for k in keywords):
+                return d
+        return None
+    if t in ("tv", "television"):
+        return _pick(["tv", "lg", "webos", "samsung", "sony"]) or _pick(["speaker"])
+    if t in ("alexa", "echo"):
+        return _pick(["echo", "alexa", "dot", "show", "plus"])
+    if t in ("laptop", "mac", "computer", "macbook"):
+        return _pick(["macbook", "mac", "laptop", "computer"]) or next(
+            (d for d in devices if d["type"].lower() == "computer"), None)
+    # no target — return currently active device or first
+    return next((d for d in devices if d["is_active"]), devices[0])
+
+
+def spotify_pause(target: str = "") -> str:
+    try:
+        sp = _get_sp()
+        dev = _find_device(target)
+        sp.pause_playback(device_id=dev["id"] if dev else None)
+        label = dev["name"] if dev else "Spotify"
+        return f"Paused on {label}."
+    except Exception as e:
+        return f"Couldn't pause: {e}"
+
+
+def spotify_resume(target: str = "") -> str:
+    try:
+        sp = _get_sp()
+        dev = _find_device(target)
+        sp.start_playback(device_id=dev["id"] if dev else None)
+        label = dev["name"] if dev else "Spotify"
+        return f"Resuming on {label}."
+    except Exception as e:
+        return f"Couldn't resume: {e}"
+
+
+def spotify_next(target: str = "") -> str:
+    try:
+        sp = _get_sp()
+        dev = _find_device(target)
+        sp.next_track(device_id=dev["id"] if dev else None)
+        return "Next track."
+    except Exception as e:
+        return f"Couldn't skip: {e}"
+
+
+def spotify_prev(target: str = "") -> str:
+    try:
+        sp = _get_sp()
+        dev = _find_device(target)
+        sp.previous_track(device_id=dev["id"] if dev else None)
+        return "Previous track."
+    except Exception as e:
+        return f"Couldn't go back: {e}"
+
+
+def spotify_volume(level: int, target: str = "") -> str:
+    try:
+        sp = _get_sp()
+        dev = _find_device(target)
+        level = max(0, min(100, level))
+        sp.volume(level, device_id=dev["id"] if dev else None)
+        label = dev["name"] if dev else "Spotify"
+        return f"Volume set to {level} on {label}."
+    except Exception as e:
+        return f"Couldn't set volume: {e}"
+
+
+def spotify_transfer(to_target: str) -> str:
+    """Transfer currently playing music to another device."""
+    try:
+        sp = _get_sp()
+        dev = _find_device(to_target)
+        if not dev:
+            return f"Couldn't find a '{to_target}' device. Make sure Spotify is open on it."
+        sp.transfer_playback(device_id=dev["id"], force_play=True)
+        return f"Transferred to {dev['name']}."
+    except Exception as e:
+        return f"Couldn't transfer: {e}"
+
+
+def play_spotify(query: str, target: str = "laptop") -> None:
+    query = query.strip()
+    target = target.strip().lower()
+    log("ACTION", f"Playing on Spotify [{target}]: {query or '(resume)'}")
+    try:
+        sp = _get_sp()
+        dev = _find_device(target)
+        if not dev:
+            raise Exception("No Spotify devices found. Open Spotify on the target device first.")
+        log("ACTION", f"Spotify device: {dev['name']}")
+        if query:
+            results = sp.search(q=query, type="track", limit=1)
+            items = results.get("tracks", {}).get("items", [])
+            if items:
+                sp.start_playback(device_id=dev["id"], uris=[items[0]["uri"]])
+                return
+        sp.start_playback(device_id=dev["id"])
+    except Exception as exc:
+        log("WARN", f"Spotipy failed ({exc}), falling back to AppleScript")
+        subprocess.run(["open", "-a", "Spotify"], check=False)
+        time.sleep(1.5)
+        if query:
+            encoded = query.replace(" ", "%20")
+            subprocess.run(["open", f"spotify:search:{encoded}"], check=False)
+            time.sleep(2.0)
+        _run_applescript('tell application "Spotify" to play')
+
+
+def web_search(query: str) -> None:
+    query = query.strip()
+    log("ACTION", f"Searching the web for: {query}")
+    webbrowser.open(f"https://www.google.com/search?q={urllib.parse.quote_plus(query)}")
+
+
+def time_context(transcript: str) -> str | None:
+    """If the user asked about the time/date, return a context string for Claude."""
+    lowered = transcript.lower()
+    now = datetime.now()
+    if "time" in lowered and ("what" in lowered or "tell" in lowered):
+        return f"The current local time is {now.strftime('%-I:%M %p')}."
+    if ("date" in lowered or "what day" in lowered) and "calendar" not in lowered and "schedule" not in lowered:
+        return f"Today's date is {now.strftime('%A, %B %-d, %Y')}."
+    return None
+
+
+_INTENT_PATTERNS = [
+    (re.compile(r"\b(?:open|launch|start)\s+(?:the\s+)?(?:app\s+)?(.+)", re.I), "open"),
+    (re.compile(r"\bput\s+(.+)", re.I), "run"),
+    (re.compile(r"\bplay\s+(.+)", re.I), "play"),
+    (re.compile(r"\b(?:search|google|look up)\s+(?:for\s+)?(.+)", re.I), "search"),
+]
+
+
+# ----------------------------------------------------------------------------
+# LG TV control (routed before the Mac intents so "open Netflix" hits the TV)
+# ----------------------------------------------------------------------------
+
+TV_UNREACHABLE = "I couldn't reach the LG TV. Make sure it's on and connected to the network."
+
+# Streaming services the TV can launch — longest/most-specific names first so
+# "prime video" wins over "prime", "disney+" over "disney", etc.
+_STREAMING = [
+    "prime video", "apple tv", "apple music", "hbo max", "disney+", "disney",
+    "netflix", "youtube", "hulu", "spotify", "crunchyroll", "pluto", "plex",
+    "jellyfin", "prime", "hbo",
+]
+
+_tv_conn = None      # cached, lazily-created live WebOS connection
+_spotify = None      # cached SpotifyTV client
+
+
+def _spotify_tv():
+    global _spotify
+    if _spotify is None:
+        _spotify = spotify_tv.SpotifyTV(sp=_get_sp())
+    return _spotify
+
+
+def _find_service(text: str) -> str | None:
+    for name in _STREAMING:
+        if name in text:
+            return name
+    return None
+
+
+def _tv_connect():
+    global _tv_conn
+    if _tv_conn is None:
+        tv = lg_tv.LGTV()
+        tv.connect()
+        _tv_conn = tv
+    return _tv_conn
+
+
+def _reset_tv() -> None:
+    global _tv_conn
+    _tv_conn = None
+
+
+def handle_tv_intent(transcript: str) -> str | None:
+    """Handle an LG TV command. Returns a spoken confirmation, or None if the
+    utterance isn't a TV command (so it can fall through to other handlers)."""
+    if lg_tv is None:
+        return None
+
+    t = transcript.lower().strip().rstrip(".!?")
+    ps5_words = ("ps5", "playstation", "console")
+    tv_words = ("tv", "television", "volume", "mute", "hdmi", "movie night",
+                "gaming setup", "louder", "quieter")
+    if any(w in t for w in ps5_words):
+        if ps5 is None:
+            return "PS5 module isn't loaded."
+        if re.search(r"\b(turn on|power on|wake|start)\b", t):
+            try: return ps5.power_on()
+            except ps5.PS5Error as e: return str(e)
+        if re.search(r"\b(turn off|power off|standby|shut down|shut off)\b", t):
+            try: return ps5.power_off()
+            except ps5.PS5Error as e: return str(e)
+        if re.search(r"\b(status|on\?|off\?|running)\b", t):
+            return ps5.get_status_str()
+    if not any(w in t for w in tv_words) and not _find_service(t):
+        return None  # not TV-related
+
+    # --- play a song on the TV's Spotify (Spotify Connect) ---
+    if spotify_tv is not None:
+        m = re.search(r"\bplay\s+(.+?)\s+(?:on|in|to)\s+(?:the\s+)?(?:tv|spotify)\b", t)
+        if m:
+            query = m.group(1).strip()
+            try:
+                return _spotify_tv().play(query)
+            except spotify_tv.SpotifyTVError as e:
+                return str(e)
+            except Exception:
+                return "I couldn't play that on the TV's Spotify."
+
+    # --- play YouTube on the TV (open browser on TV via YouTube app) ---
+    if youtube_tool and re.search(r"\byoutube\b", t) and re.search(r"\b(tv|television)\b", t):
+        m = re.search(r"\bplay\s+(.+?)\s+on\b", t) or re.search(r"\bplay\s+(.+)", t)
+        if m:
+            query = re.sub(r"\b(on\s+)?(youtube|tv|television|the)\b", "", m.group(1), flags=re.I).strip()
+            try:
+                tv = _tv_connect()
+                tv.launch_app("youtube")
+                return f"Opening YouTube on the TV. Search for '{query}'."
+            except Exception:
+                _reset_tv()
+                return TV_UNREACHABLE
+
+    # --- power on: Wake-on-LAN, needs no live connection ---
+    if re.search(r"\b(turn on|power on|switch on|wake)\b", t) and ("tv" in t or "television" in t):
+        try:
+            lg_tv.LGTV().power_on()
+            return "Turning on the TV. Give it a few seconds."
+        except Exception:
+            return "I couldn't send the wake signal to the TV."
+
+    # --- movie night preset ---
+    if "movie night" in t:
+        service = _find_service(t) or "netflix"
+        try:
+            _tv_connect().launch_app(service)
+            return f"Movie night. {service.title()} is opening on your TV."
+        except Exception:
+            _reset_tv()
+            try:
+                lg_tv.LGTV().power_on()
+            except Exception:
+                pass
+            return "Starting movie night — I'm waking the TV. Give it a few seconds, then ask again."
+
+    # --- gaming setup: switch TV input + wake PS5 ---
+    if "gaming setup" in t:
+        msg = ""
+        try:
+            label = _tv_connect().set_input(os.getenv("PS5_HDMI", "HDMI 2"))
+            msg += label + ". "
+        except Exception:
+            _reset_tv()
+            msg += "Couldn't switch the TV input. "
+        if ps5 is not None:
+            try:
+                msg += ps5.power_on()
+            except Exception as e:
+                msg += str(e)
+        return msg.strip()
+
+    # --- everything below needs a live connection ---
+    try:
+        tv = _tv_connect()
+    except Exception:
+        _reset_tv()
+        return TV_UNREACHABLE
+
+    try:
+        # power off
+        if re.search(r"\b(turn off|power off|switch off|shut off|shut down)\b", t) and \
+           ("tv" in t or "television" in t):
+            tv.power_off()
+            _reset_tv()
+            return "Turning off the TV."
+
+        # launch a streaming app
+        service = _find_service(t)
+        if service and re.search(r"\b(open|launch|watch|put on|stream|play|start|go to)\b", t):
+            tv.launch_app(service)
+            return f"{service.title()} is opening on your TV."
+
+        # switch HDMI / input
+        m = re.search(r"(hdmi\s*[1-4]|\bav\b)", t)
+        if m and re.search(r"\b(switch|change|input|source|go to|hdmi)\b", t):
+            raw = m.group(1).replace(" ", "")
+            label = ("HDMI " + raw[4:]) if raw.startswith("hdmi") else "AV"
+            return tv.set_input(label).replace("Switched to", "Switched the TV to")
+
+        # exact volume level — only if NOT a Spotify volume command
+        if not re.search(r"\bspotify\b", t):
+            m = re.search(r"\bvolume\b.*?(\d+)\s*%?|\bset\s+(?:the\s+)?volume\s+(?:to|at)\s+(\d+)", t)
+            if m:
+                level = int(m.group(1) or m.group(2))
+                try: return tv.set_volume(level)
+                except Exception: pass
+
+        # volume / mute
+        if re.search(r"\b(volume up|louder|turn it up|turn up)\b", t):
+            tv.volume_up(); return "Volume up."
+        if re.search(r"\b(volume down|quieter|turn it down|turn down|lower)\b", t):
+            tv.volume_down(); return "Volume down."
+        if "unmute" in t:
+            tv.mute(False); return "Unmuted."
+        if "mute" in t:
+            tv.mute(True); return "Muted."
+    except Exception:
+        _reset_tv()
+        return TV_UNREACHABLE
+
+    return None
+
+
+def handle_calendar_intent(transcript: str) -> str | None:
+    """Handle calendar voice commands. Returns spoken reply or None."""
+    if calendar_tool is None:
+        return None
+    t = transcript.lower().strip().rstrip(".!?")
+    cal_words = ("calendar", "schedule", "event", "meeting", "appointment",
+                 "what do i have", "what's on", "remind", "add", "create",
+                 "delete", "remove", "cancel", "clear")
+    if not any(w in t for w in cal_words):
+        return None
+    try:
+        if re.search(r"\b(delete|remove|cancel|clear)\b", t):
+            offset = 1 if "tomorrow" in t else 0
+            return calendar_tool.delete_event_by_query(transcript, offset)
+        if re.search(r"\b(add|create|schedule|set up|put)\b", t):
+            return calendar_tool.parse_and_create(transcript)
+        if re.search(r"\b(tomorrow)\b", t):
+            return calendar_tool.format_events(calendar_tool.get_events(1), "tomorrow")
+        if re.search(r"\b(today|tonight|this evening|my day|schedule)\b", t):
+            return calendar_tool.format_events(calendar_tool.get_events(0), "today")
+    except calendar_tool.CalendarError as e:
+        return str(e)
+    except Exception as e:
+        return f"Calendar error: {e}"
+    return None
+
+
+def handle_tasks_intent(transcript: str) -> str | None:
+    if tasks_tool is None:
+        return None
+    t = transcript.lower().strip().rstrip(".!?")
+    task_words = ("task", "tasks", "reminder", "reminders", "to do", "to-do", "todo")
+    if not any(w in t for w in task_words):
+        return None
+    try:
+        if re.search(r"\b(add|create|set|remind)\b", t):
+            return tasks_tool.parse_and_create_task(transcript)
+        # "I paid the rent", "I did X", "I finished X", "done with X"
+        m = re.search(r"\b(?:i\s+(?:paid|did|finished|completed|done with|crossed off)|mark(?:ed)?\s+(?:as\s+)?done)\s+(.+)", t)
+        if m:
+            return tasks_tool.delete_task_by_title(m.group(1).strip())
+        if "tomorrow" in t:
+            return tasks_tool.format_tasks(tasks_tool.get_tasks(1), "tomorrow")
+        if "all" in t or "everything" in t:
+            return tasks_tool.format_tasks(tasks_tool.get_all_tasks(), "in total")
+        # date-specific: "any reminders for june 30"
+        date_m = re.search(r"for\s+(.+)$", t)
+        if date_m:
+            from dateutil import parser as dateparser
+            from datetime import datetime
+            try:
+                dt = dateparser.parse(date_m.group(1), default=datetime.now().astimezone())
+                offset = (dt.date() - datetime.now().date()).days
+                return tasks_tool.format_tasks(tasks_tool.get_tasks(offset), dt.strftime('%A, %B %-d'))
+            except Exception:
+                pass
+        return tasks_tool.format_tasks(tasks_tool.get_tasks(0), "today")
+    except tasks_tool.TasksError as e:
+        return str(e)
+    except Exception as e:
+        return f"Tasks error: {e}"
+
+
+def route_command(transcript: str) -> str | None:
+    """Try to handle the utterance as a device/Mac command. Returns a spoken
+    confirmation if handled, else None (so it goes to the conversational brain)."""
+    spoken = handle_tv_intent(transcript)
+    if spoken is not None:
+        return spoken
+
+    spoken = handle_calendar_intent(transcript)
+    if spoken is not None:
+        return spoken
+
+    spoken = handle_tasks_intent(transcript)
+    if spoken is not None:
+        return spoken
+
+    t = transcript.lower().strip().rstrip(".!?")
+    if re.search(r"\b(lock|lock the screen|lock my screen|lock the mac|lock my mac)\b", t):
+        lock_screen()
+        return "Locking your screen."
+
+    # --- Spotify instant controls (no API round-trip) ---
+    _target = ""
+    if "alexa" in t or "echo" in t: _target = "alexa"
+    elif "tv" in t or "television" in t: _target = "tv"
+    elif "laptop" in t or "mac" in t or "computer" in t: _target = "laptop"
+
+    if re.search(r"\b(stop|pause|stop the music|pause the music|stop playing|pause playing)\b", t):
+        return spotify_pause(_target)
+    if re.search(r"\b(resume|continue|unpause|play again)\b", t) and not re.search(r"\bplay\s+\w", t):
+        return spotify_resume(_target)
+    if re.search(r"\b(next|skip|next song|next track|skip this)\b", t):
+        return spotify_next(_target)
+    if re.search(r"\b(previous|prev|go back|last song|last track)\b", t):
+        return spotify_prev(_target)
+    m = re.search(r"\bvolume\s+(\d+)|\bset\s+(?:spotify\s+)?volume\s+to\s+(\d+)", t)
+    if m and not re.search(r"\btv\b", t):
+        level = int(m.group(1) or m.group(2))
+        return spotify_volume(level, _target)
+    if re.search(r"\b(transfer|move|switch)\b.+\b(to|on)\b", t):
+        dest = "tv" if "tv" in t else "alexa" if ("alexa" in t or "echo" in t) else "laptop"
+        return spotify_transfer(dest)
+
+    text = transcript.strip().rstrip(".!?")
+    cal_keywords = ("calendar", "schedule", "meeting", "appointment", "event")
+    for pattern, intent in _INTENT_PATTERNS:
+        match = pattern.search(text)
+        if not match:
+            continue
+        target = match.group(1).strip()
+        # don't let "play" or "open" hijack calendar sentences
+        if any(w in text.lower() for w in cal_keywords):
+            continue
+        if intent == "open":
+            open_app(target)
+            return f"Opening {target}."
+        if intent == "run":
+            # "run X on youtube" → open in Mac browser
+            if youtube_tool and "youtube" in text.lower():
+                yt_query = re.sub(r"\bon\s+youtube\b", "", target, flags=re.I).strip()
+                try:
+                    return youtube_tool.play_video(yt_query)
+                except youtube_tool.YouTubeError as e:
+                    return str(e)
+            open_app(target)
+            return f"Opening {target}."
+        if intent == "play":
+            # YouTube on TV: "play X on youtube" → launch YouTube app on TV
+            if youtube_tool and "youtube" in text.lower():
+                yt_query = re.sub(r"\bon\s+youtube\b", "", target, flags=re.I).strip()
+                if lg_tv:
+                    try:
+                        _tv_connect().launch_app("youtube")
+                        return f"Opening YouTube on the TV."
+                    except Exception:
+                        _reset_tv()
+                else:
+                    try:
+                        return youtube_tool.play_video(yt_query)
+                    except youtube_tool.YouTubeError as e:
+                        return str(e)
+            play_spotify(target)
+            return f"Playing {target}."
+        if intent == "search":
+            web_search(target)
+            return f"Searching the web for {target}."
+    return None
+
+
+# ----------------------------------------------------------------------------
+# Audio capture
+# ----------------------------------------------------------------------------
+
+def capture_speech(pa: pyaudio.PyAudio, wait_seconds: float | None = None) -> bytes:
+    """
+    Record a single spoken utterance: wait for speech to start, then record until
+    ~1.5s of silence (or the max length). Returns 16 kHz mono 16-bit PCM.
+
+    wait_seconds=None  → wait forever for speech to begin (used by the wake loop).
+    wait_seconds=N     → give up if no speech starts within N seconds (returns b"").
+    """
+    stream = pa.open(
+        rate=SAMPLE_RATE, channels=1, format=pyaudio.paInt16,
+        input=True, frames_per_buffer=RECORD_CHUNK,
+    )
+    frames: list[bytes] = []
+    silent_for = 0.0
+    started = False
+    waited = 0.0
+    elapsed = 0.0
+    seconds_per_chunk = RECORD_CHUNK / SAMPLE_RATE
+
+    try:
+        while True:
+            data = stream.read(RECORD_CHUNK, exception_on_overflow=False)
+            rms = audioop.rms(data, 2)
+
+            if not started:
+                if rms >= SILENCE_THRESHOLD:
+                    started = True
+                    frames.append(data)
+                else:
+                    waited += seconds_per_chunk
+                    if wait_seconds is not None and waited >= wait_seconds:
+                        break
+                continue
+
+            frames.append(data)
+            elapsed += seconds_per_chunk
+            if rms >= SILENCE_THRESHOLD:
+                silent_for = 0.0
+            else:
+                silent_for += seconds_per_chunk
+                if silent_for >= SILENCE_DURATION:
+                    break
+            if elapsed >= MAX_RECORD_SECONDS:
+                break
+    finally:
+        stream.stop_stream()
+        stream.close()
+
+    return b"".join(frames) if started else b""
+
+
+def transcribe(pcm: bytes, whisper: WhisperModel) -> str:
+    """Write PCM to a temp WAV and transcribe it with whisper.cpp."""
+    if not pcm:
+        return ""
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
+        path = f.name
+    try:
+        with wave.open(path, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(SAMPLE_RATE)
+            wf.writeframes(pcm)
+        segments = whisper.transcribe(path)
+        return " ".join(seg.text.strip() for seg in segments).strip()
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+# ----------------------------------------------------------------------------
+# Wake-word detection: whisper engine
+# ----------------------------------------------------------------------------
+
+def _normalize(text: str) -> list[str]:
+    return re.sub(r"[^a-z0-9\s]", " ", text.lower()).split()
+
+
+def _wake_index(words: list[str]) -> int:
+    """Return the index just after the wake word, or -1 if not present."""
+    for i, word in enumerate(words):
+        # Loose match: "david", "davide", "davids", or a near homophone "dave".
+        if word.startswith(WAKE_WORD) or (WAKE_WORD == "david" and word == "dave"):
+            return i + 1
+    return -1
+
+
+def whisper_wake_loop(pa: pyaudio.PyAudio, whisper: WhisperModel) -> tuple[str, bytes]:
+    """
+    Block until the wake word is heard. Returns (command, pcm) where pcm is the
+    full audio chunk including the wake word for speaker verification.
+    """
+    while True:
+        pcm = capture_speech(pa, wait_seconds=None)
+        text = transcribe(pcm, whisper)
+        if not text:
+            continue
+        words = _normalize(text)
+        idx = _wake_index(words)
+        if idx >= 0:
+            log("WAKE", f"Heard wake word in: \"{text}\"")
+            return " ".join(words[idx:]).strip(), pcm
+
+
+# ----------------------------------------------------------------------------
+# Wake-word detection: Porcupine engine
+# ----------------------------------------------------------------------------
+
+def porcupine_wake_loop(porcupine, stream) -> str:
+    while True:
+        pcm = stream.read(porcupine.frame_length, exception_on_overflow=False)
+        frame = struct.unpack_from("h" * porcupine.frame_length, pcm)
+        if porcupine.process(frame) >= 0:
+            log("WAKE", "Wake word detected")
+            return ""  # Porcupine gives no transcript; record the command next
+
+
+# ----------------------------------------------------------------------------
+# Startup checks
+# ----------------------------------------------------------------------------
+
+def check_config() -> None:
+    missing = []
+    if WAKE_ENGINE == "porcupine" and not PICOVOICE_ACCESS_KEY:
+        missing.append("PICOVOICE_ACCESS_KEY (required for WAKE_ENGINE=porcupine)")
+    if BRAIN == "groq" and not GROQ_API_KEY:
+        missing.append("GROQ_API_KEY (required for BRAIN=groq)")
+    if BRAIN == "claude" and not ANTHROPIC_API_KEY:
+        missing.append("ANTHROPIC_API_KEY (required for BRAIN=claude)")
+    if BRAIN == "gemini" and not GEMINI_API_KEY:
+        missing.append("GEMINI_API_KEY (required for BRAIN=gemini)")
+    if VOICE == "elevenlabs" and not ELEVENLABS_API_KEY:
+        missing.append("ELEVENLABS_API_KEY (required for VOICE=elevenlabs)")
+    if missing:
+        log("ERROR", f"Missing required env vars: {', '.join(missing)}")
+        log("ERROR", "Set them in a .env file (see README.md). Exiting.")
+        sys.exit(1)
+
+
+# ----------------------------------------------------------------------------
+# Main loop
+# ----------------------------------------------------------------------------
+
+def handle_command(command: str, whisper: WhisperModel, pa: pyaudio.PyAudio, pcm: bytes = b"") -> None:
+    """Transcribe (if needed), think, speak, and act on one user command."""
+    if not command:
+        # Wake word only — record the follow-up command.
+        log("LISTENING", "(go ahead)")
+        pcm = capture_speech(pa, wait_seconds=5.0)
+        command = transcribe(pcm, whisper)
+
+    if not is_authorized_speaker(pcm):
+        log("VOICE", "Unauthorized speaker — ignoring")
+        return
+
+    if not command:
+        log("HEARD", "(nothing intelligible)")
+        return
+
+    log("HEARD", command)
+
+    # Stage 1: regex fast-path — zero latency, no API call
+    action = route_command(command)
+    if action is not None:
+        log("JARVIS", action)
+        speak(action)
+        return
+
+    # Stage 2: Groq function calling — fast 8b router handles ambiguous commands
+    context = time_context(command)
+    if BRAIN == "groq":
+        result = groq_route(command, extra_context=context)
+        if result is not None:
+            remember("user", command)
+            remember("assistant", result)
+            log("JARVIS", result)
+            speak(result)
+            return
+
+    # Stage 3: full conversational brain for pure Q&A
+    reply = ask_claude(command, extra_context=context)
+    log("JARVIS", reply)
+    speak(reply)
+
+
+def main() -> None:
+    check_config()
+
+    log("BOOT", f"Wake engine: {WAKE_ENGINE} | Brain: {BRAIN} | Voice: {VOICE}")
+
+    log("BOOT", f"Loading whisper.cpp model '{WHISPER_MODEL}'...")
+    whisper = WhisperModel(WHISPER_MODEL, print_progress=False, print_realtime=False)
+
+    pa = pyaudio.PyAudio()
+
+    porcupine = None
+    porc_stream = None
+    if WAKE_ENGINE == "porcupine":
+        import pvporcupine
+        if PORCUPINE_KEYWORD_PATH:
+            porcupine = pvporcupine.create(
+                access_key=PICOVOICE_ACCESS_KEY, keyword_paths=[PORCUPINE_KEYWORD_PATH])
+        else:
+            porcupine = pvporcupine.create(
+                access_key=PICOVOICE_ACCESS_KEY, keywords=[PORCUPINE_KEYWORD])
+        porc_stream = pa.open(
+            rate=porcupine.sample_rate, channels=1, format=pyaudio.paInt16,
+            input=True, frames_per_buffer=porcupine.frame_length)
+        wake_name = PORCUPINE_KEYWORD if not PORCUPINE_KEYWORD_PATH else "(custom)"
+    else:
+        wake_name = WAKE_WORD
+
+    log("BOOT", f"Ready. Say '{wake_name}' to wake me.")
+
+    try:
+        while True:
+            log("LISTENING")
+            try:
+                if WAKE_ENGINE == "porcupine":
+                    command = porcupine_wake_loop(porcupine, porc_stream)
+                    porc_stream.stop_stream()  # release mic for command capture
+                    try:
+                        handle_command(command, whisper, pa)
+                    finally:
+                        porc_stream.start_stream()
+                else:
+                    command, pcm = whisper_wake_loop(pa, whisper)
+                    handle_command(command, whisper, pa, pcm)
+            except Exception as exc:
+                log("ERROR", str(exc))
+                speak("Sorry, I ran into an issue.")
+    except KeyboardInterrupt:
+        log("SHUTDOWN", "Goodbye.")
+    finally:
+        if porc_stream is not None:
+            porc_stream.close()
+        pa.terminate()
+        if porcupine is not None:
+            porcupine.delete()
+
+
+if __name__ == "__main__":
+    main()
