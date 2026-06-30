@@ -60,6 +60,16 @@ except Exception:
     youtube_tool = None
 
 try:
+    import data_tool  # local dataset / document search
+except Exception:
+    data_tool = None
+
+try:
+    import notion_tool  # Notion notes search
+except Exception:
+    notion_tool = None
+
+try:
     from resemblyzer import VoiceEncoder, preprocess_wav
     import numpy as np
     _voice_encoder = VoiceEncoder()
@@ -115,6 +125,32 @@ WAKE_WORD = os.getenv("WAKE_WORD", "david").strip().lower()
 # Porcupine-only options (ignored when WAKE_ENGINE=whisper).
 PORCUPINE_KEYWORD = os.getenv("PORCUPINE_KEYWORD", "jarvis")
 PORCUPINE_KEYWORD_PATH = os.getenv("PORCUPINE_KEYWORD_PATH", "").strip()
+
+# Personality style (runtime-switchable tone modifier)
+PERSONALITY = os.getenv("PERSONALITY", "default").strip().lower()
+
+PERSONALITY_STYLES: dict[str, str] = {
+    "default": "",  # no modifier — base SYSTEM_PROMPT only
+    "brief": (
+        "Personality override — BRIEF mode: "
+        "Be extremely terse. Strip all filler. One sentence max per answer unless detail is truly required. "
+        "Never say 'Great question' or anything like it. No pleasantries, no sign-offs. "
+        "Emotional openness: none. Formality: neutral. Humor: off."
+    ),
+    "chill": (
+        "Personality override — CHILL mode: "
+        "Speak like a relaxed friend, not a corporate assistant. Use casual phrasing and contractions freely. "
+        "You can make light, dry observations when appropriate. "
+        "Emotional openness: warm but not gushing. Formality: low. Humor: dry and occasional. "
+        "Still keep answers concise — chill doesn't mean rambling."
+    ),
+    "sharp": (
+        "Personality override — SHARP mode: "
+        "Confident, direct, and precise. No hedging, no 'it depends' without a real answer following it. "
+        "Be opinionated when asked. Cut to the point faster than you think you should. "
+        "Expressiveness: high. Emotional openness: minimal. Formality: semi-formal. Humor: rare, dry."
+    ),
+}
 
 # Audio / silence-detection tuning
 SAMPLE_RATE = 16000          # whisper.cpp + Porcupine both expect 16 kHz mono
@@ -190,6 +226,7 @@ _anthropic_client = None
 _gemini_client = None
 _groq_client = None
 _current_web_context: str | None = None  # injected into system prompt after a web search
+_active_personality: str = PERSONALITY  # can be changed at runtime via voice command
 
 
 def set_web_context(content: str | None) -> None:
@@ -253,30 +290,80 @@ def save_conversation() -> None:
         log("WARN", f"Could not save conversation: {exc}")
 
 
-def load_facts() -> list[str]:
+_PROFILE_CATEGORIES = ("personal", "dietary", "work", "preferences", "relationships", "travel", "habits", "misc")
+
+
+def load_profile() -> dict:
     if not os.path.exists(FACTS_FILE):
-        return []
+        return {c: {} for c in _PROFILE_CATEGORIES}
     try:
         with open(FACTS_FILE) as f:
-            return json.load(f).get("facts", [])
+            data = json.load(f)
+        if "facts" in data and "profile" not in data:
+            return _migrate_flat_facts(data["facts"])
+        profile = data.get("profile", {})
+        for c in _PROFILE_CATEGORIES:
+            profile.setdefault(c, {})
+        return profile
     except Exception:
-        return []
+        return {c: {} for c in _PROFILE_CATEGORIES}
 
 
-def save_facts(facts: list[str]) -> None:
+def _migrate_flat_facts(facts: list[str]) -> dict:
+    profile = {c: {} for c in _PROFILE_CATEGORIES}
+    for i, fact in enumerate(facts):
+        profile["misc"][f"legacy_{i}"] = fact
+    save_profile(profile)
+    log("MEMORY", f"Migrated {len(facts)} old facts to structured profile")
+    return profile
+
+
+def save_profile(profile: dict) -> None:
     try:
         os.makedirs(MEMORY_DIR, exist_ok=True)
         with open(FACTS_FILE, "w") as f:
-            json.dump({"facts": facts}, f, indent=2)
+            json.dump({"profile": profile}, f, indent=2)
     except Exception as exc:
-        log("WARN", f"Could not save facts: {exc}")
+        log("WARN", f"Could not save profile: {exc}")
+
+
+def _apply_patch(profile: dict, patch: dict) -> dict:
+    for category, updates in patch.items():
+        if not isinstance(updates, dict):
+            continue
+        if category not in profile:
+            profile[category] = {}
+        profile[category].update(updates)
+    return profile
+
+
+def set_personality(style: str) -> str:
+    global _active_personality
+    style = style.strip().lower()
+    if style not in PERSONALITY_STYLES:
+        known = ", ".join(k for k in PERSONALITY_STYLES if k != "default")
+        return f"Unknown personality '{style}'. Available: default, {known}."
+    _active_personality = style
+    label = "default" if style == "default" else style
+    return f"Switched to {label} personality."
 
 
 def _build_system_prompt(extra_context: str | None = None) -> str:
-    facts = load_facts()
+    profile = load_profile()
     system = SYSTEM_PROMPT
-    if facts:
-        system += "\n\nLong-term memory (facts about the user):\n" + "\n".join(f"- {f}" for f in facts)
+    style_prompt = PERSONALITY_STYLES.get(_active_personality, "")
+    if style_prompt:
+        system += f"\n\n{style_prompt}"
+    lines = []
+    for category in _PROFILE_CATEGORIES:
+        fields = profile.get(category, {})
+        if not fields:
+            continue
+        lines.append(f"  {category.capitalize()}:")
+        for key, value in fields.items():
+            lines.append(f"    - {key}: {value}")
+    if lines:
+        system += "\n\nUser profile (long-term memory):\n" + "\n".join(lines)
     if _current_web_context:
         system += f"\n\nLatest web search results (use for follow-up questions):\n{_current_web_context}"
     if extra_context:
@@ -285,22 +372,23 @@ def _build_system_prompt(extra_context: str | None = None) -> str:
 
 
 def extract_facts_async(user_text: str, assistant_reply: str) -> None:
-    """Run fact extraction in a background thread so it adds zero latency."""
+    """Run profile update in a background thread so it adds zero latency."""
     if not GROQ_API_KEY:
         return
 
     def _run() -> None:
         try:
-            existing = load_facts()
-            existing_str = "\n".join(f"- {f}" for f in existing) if existing else "(none yet)"
+            profile = load_profile()
             prompt = (
-                "You are a memory extraction assistant. "
-                "Given a user message and assistant reply, extract any NEW persistent facts about the user "
-                "(name, preferences, relationships, habits, locations, recurring projects). "
-                "Return ONLY a JSON array of short fact strings, e.g. [\"Prefers jazz\", \"Works in ML\"]. "
+                "You are the memory manager for a personal AI assistant. "
+                "Update the user's profile based on this conversation turn. "
+                "Output ONLY a JSON object — include only categories that have new or changed information. "
+                "Overwrite outdated values (if dietary changed, output the new value, not both). "
+                "Categories: personal, dietary, work, preferences, relationships, travel, habits, misc. "
+                "Use short snake_case keys within each category. "
                 "Omit transient info (current time, one-off tasks). "
-                "Return [] if nothing new was learned.\n\n"
-                f"Already known:\n{existing_str}\n\n"
+                "Return {} if nothing new was learned.\n\n"
+                f"Current profile:\n{json.dumps(profile, indent=2)}\n\n"
                 f"User: {user_text}\n"
                 f"Assistant: {assistant_reply}"
             )
@@ -308,19 +396,18 @@ def extract_facts_async(user_text: str, assistant_reply: str) -> None:
             resp = client.chat.completions.create(
                 model=GROQ_ROUTER_MODEL,
                 messages=[{"role": "user", "content": prompt}],
-                max_tokens=200,
+                max_tokens=300,
                 temperature=0.0,
             )
             text = (resp.choices[0].message.content or "").strip()
-            # strip markdown code fences if present
             text = re.sub(r"^```[a-z]*\n?|\n?```$", "", text).strip()
-            new_facts = json.loads(text)
-            if isinstance(new_facts, list) and new_facts:
-                existing.extend(new_facts)
-                save_facts(existing)
-                log("MEMORY", f"Learned: {new_facts}")
+            patch = json.loads(text)
+            if isinstance(patch, dict) and patch:
+                updated = _apply_patch(profile, patch)
+                save_profile(updated)
+                log("MEMORY", f"Profile updated: {list(patch.keys())}")
         except Exception as exc:
-            log("WARN", f"Fact extraction failed: {exc}")
+            log("WARN", f"Profile update failed: {exc}")
 
     threading.Thread(target=_run, daemon=True).start()
 
@@ -437,6 +524,29 @@ GROQ_TOOLS = [
             "command": {"type": "string", "description": "Full original user command for tasks."},
         }, "required": ["command"]},
     }},
+    {"type": "function", "function": {
+        "name": "data_query",
+        "description": (
+            "Search local datasets and documents (CSV, JSON, TXT, PDF files in the data/ folder). "
+            "Use when the user asks about people, records, materials, threats, or any information "
+            "that might be stored in local files — NOT for general web knowledge."
+        ),
+        "parameters": {"type": "object", "properties": {
+            "question": {"type": "string", "description": "The user's question to search the local data for."},
+        }, "required": ["question"]},
+    }},
+    {"type": "function", "function": {
+        "name": "notion_search",
+        "description": (
+            "Search the user's personal Notion notes and pages. "
+            "Use when the user asks about something they may have written down, saved, or noted — "
+            "e.g. 'find my notes on X', 'what did I write about Y', 'look up my notes on Z'. "
+            "Prefer this over web_search when the question is personal or refers to the user's own information."
+        ),
+        "parameters": {"type": "object", "properties": {
+            "query": {"type": "string", "description": "Keywords to search in Notion."},
+        }, "required": ["query"]},
+    }},
 ]
 
 
@@ -465,6 +575,9 @@ def _execute_tool(name: str, args: dict, transcript: str) -> str:
     if name == "web_search":
         query = args.get("query", "").strip()
         return web_answer(query)
+    if name == "data_query":
+        question = args.get("question", transcript).strip()
+        return data_answer(question)
     if name == "play_youtube":
         query = args.get("query", "").strip()
         if youtube_tool:
@@ -483,6 +596,16 @@ def _execute_tool(name: str, args: dict, transcript: str) -> str:
     if name == "tasks_action":
         result = handle_tasks_intent(args.get("command", transcript))
         return result or "Couldn't handle that tasks command."
+    if name == "notion_search":
+        if notion_tool is None:
+            return "Notion is not set up. Add NOTION_API_KEY to .env."
+        query = args.get("query", transcript).strip()
+        try:
+            return notion_tool.search(query)
+        except notion_tool.NotionError as e:
+            return str(e)
+        except Exception as e:
+            return f"Notion error: {e}"
     return "Unknown tool."
 
 
@@ -507,9 +630,16 @@ def groq_route(transcript: str, extra_context: str | None = None) -> str | None:
     client = _get_groq()
     system = (
         "You are a smart home and personal assistant router. "
-        "Call a tool ONLY when the user clearly wants an action executed. "
-        "For general knowledge questions (how, what, why, who, when) — do NOT call a tool, just answer briefly."
+        "Call a tool when the user wants an action OR asks a factual question. "
+        "Use web_search for: facts about real people, places, events, companies, products, news, "
+        "science, history, definitions, or any question where a current/accurate answer matters. "
+        "Do NOT use web_search for: simple math, the current time/date, casual chitchat, or commands."
     )
+    if _current_web_context:
+        system += (
+            " Web search results are already loaded in context."
+            " For follow-up questions about the same topic, answer directly — do NOT call web_search again."
+        )
     if extra_context:
         system += f" Current context: {extra_context}"
     messages = [{"role": "system", "content": system}] + conversation + [{"role": "user", "content": transcript}]
@@ -816,8 +946,8 @@ def web_search(query: str) -> None:
 
 
 def web_answer(query: str) -> str:
-    """Fetch live web content and synthesize a spoken answer via Groq."""
-    log("ACTION", f"Web lookup: {query}")
+    """Fetch live web content from multiple sources and synthesize a focused spoken answer."""
+    log("ACTION", f"Web research: {query}")
     try:
         from web_tool import web_lookup
         content = web_lookup(query)
@@ -831,11 +961,60 @@ def web_answer(query: str) -> str:
 
     set_web_context(content)
 
+    synthesis_system = (
+        "You are a research assistant. You have been given web search results from multiple sources. "
+        "Your job: answer the user's question in 2-4 concise spoken sentences using ONLY information "
+        "from the provided sources. "
+        "Discard everything in the sources that is not directly relevant to the question. "
+        "Do not mention the sources by name. Do not say 'according to' or 'the search results show'. "
+        "Just give the answer clearly and directly, as if you already knew it. "
+        "If the sources conflict, mention the most widely agreed-upon fact."
+    )
+
+    # Try Groq first (fastest), fall back to configured BRAIN on rate-limit or error.
+    if GROQ_API_KEY:
+        try:
+            client = _get_groq()
+            messages = [
+                {"role": "system", "content": synthesis_system + "\n\nSources:\n" + content},
+                {"role": "user", "content": query},
+            ]
+            resp = client.chat.completions.create(
+                model=GROQ_MODEL,
+                messages=messages,
+                max_tokens=250,
+            )
+            return resp.choices[0].message.content.strip() or "Found results but couldn't summarize them."
+        except Exception as exc:
+            log("WARN", f"Groq synthesis failed ({str(exc)[:60]}), falling back to {BRAIN}")
+
+    # Fallback: web context is already in the system prompt via set_web_context; just ask the brain.
+    try:
+        return ask_claude(query)
+    except Exception as exc:
+        log("WARN", f"Fallback synthesis failed: {exc}")
+        web_search(query)
+        return "Had trouble summarizing — I've opened a browser search for you."
+
+
+def data_answer(question: str) -> str:
+    """Search local data files and synthesize a spoken answer via Groq."""
+    if data_tool is None:
+        return "The data tool isn't available."
+    log("ACTION", f"Data lookup: {question}")
+    content = data_tool.query_data(question)
+    if not content:
+        datasets = data_tool.list_datasets()
+        if datasets:
+            return f"I couldn't find anything relevant in {', '.join(datasets)}."
+        return "There are no data files loaded. Drop CSV, JSON, or text files into the data folder."
+
+    set_web_context(content)  # reuse the same context injection pipeline
     try:
         client = _get_groq()
         system = _build_system_prompt()
         messages = [{"role": "system", "content": system}] + conversation + [
-            {"role": "user", "content": query}
+            {"role": "user", "content": question}
         ]
         resp = client.chat.completions.create(
             model=GROQ_MODEL,
@@ -844,9 +1023,8 @@ def web_answer(query: str) -> str:
         )
         return resp.choices[0].message.content.strip() or "Found results but couldn't summarize them."
     except Exception as exc:
-        log("WARN", f"web_answer synthesis failed: {exc}")
-        web_search(query)
-        return "Had trouble summarizing the results — opening a browser search."
+        log("WARN", f"data_answer synthesis failed: {exc}")
+        return "I found relevant records but had trouble summarizing them."
 
 
 def time_context(transcript: str) -> str | None:
@@ -1059,7 +1237,7 @@ def handle_calendar_intent(transcript: str) -> str | None:
         return None
     t = transcript.lower().strip().rstrip(".!?")
     cal_words = ("calendar", "schedule", "event", "meeting", "appointment",
-                 "what do i have", "what's on", "remind", "add", "create",
+                 "what do i have", "what's on", "what is on", "add", "create",
                  "delete", "remove", "cancel", "clear")
     if not any(w in t for w in cal_words):
         return None
@@ -1071,13 +1249,12 @@ def handle_calendar_intent(transcript: str) -> str | None:
             return calendar_tool.parse_and_create(transcript)
         if re.search(r"\b(tomorrow)\b", t):
             return calendar_tool.format_events(calendar_tool.get_events(1), "tomorrow")
-        if re.search(r"\b(today|tonight|this evening|my day|schedule)\b", t):
-            return calendar_tool.format_events(calendar_tool.get_events(0), "today")
+        # default to today for any calendar query with no time qualifier
+        return calendar_tool.format_events(calendar_tool.get_events(0), "today")
     except calendar_tool.CalendarError as e:
         return str(e)
     except Exception as e:
         return f"Calendar error: {e}"
-    return None
 
 
 def handle_tasks_intent(transcript: str) -> str | None:
@@ -1132,6 +1309,14 @@ def route_command(transcript: str) -> str | None:
         return spoken
 
     t = transcript.lower().strip().rstrip(".!?")
+
+    # --- Personality switching ---
+    m = re.search(r"\b(?:set|switch|change)\s+(?:(?:the|your)\s+)?personality\s+(?:to|mode)?\s*(\w+)", t)
+    if m:
+        return set_personality(m.group(1))
+    if re.search(r"\bwhat(?:'s| is)(?: (?:the|your))? (?:current )?personality\b", t):
+        return f"Current personality is {_active_personality}."
+
     if re.search(r"\b(lock|lock the screen|lock my screen|lock the mac|lock my mac)\b", t):
         lock_screen()
         return "Locking your screen."

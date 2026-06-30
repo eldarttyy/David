@@ -1,12 +1,13 @@
-"""Real-time web search and page fetching for Jarvis."""
+"""Real-time web research for Jarvis — multi-source fetch + relevance extraction."""
 import re
-import urllib.parse
+import threading
 import requests
 from bs4 import BeautifulSoup
 
 SEARCH_TIMEOUT = 8
-MAX_PAGE_CHARS = 3500
-MAX_SNIPPET_RESULTS = 4
+MAX_PAGE_CHARS = 2500   # per page — enough for dense facts without overwhelming the LLM
+MAX_PAGES = 3           # fetch this many full pages in parallel
+MAX_SNIPPET_RESULTS = 6
 
 _HEADERS = {
     "User-Agent": (
@@ -14,6 +15,13 @@ _HEADERS = {
         "AppleWebKit/537.36 (KHTML, like Gecko) "
         "Chrome/124.0.0.0 Safari/537.36"
     )
+}
+
+# Domains that rarely contain useful article text — skip full fetch for these
+_SKIP_FETCH_DOMAINS = {
+    "reddit.com", "twitter.com", "x.com", "facebook.com",
+    "instagram.com", "tiktok.com", "youtube.com", "pinterest.com",
+    "amazon.com", "ebay.com",
 }
 
 
@@ -43,8 +51,15 @@ def _ddg_snippets(query: str) -> list[dict]:
     return results
 
 
+def _should_fetch(url: str) -> bool:
+    for domain in _SKIP_FETCH_DOMAINS:
+        if domain in url:
+            return False
+    return bool(url)
+
+
 def _fetch_page(url: str) -> str:
-    """Fetch a page and return its cleaned text content."""
+    """Fetch a page and return its cleaned main-body text."""
     if not url.startswith("http"):
         url = "https://" + url
     resp = requests.get(url, headers=_HEADERS, timeout=SEARCH_TIMEOUT, allow_redirects=True)
@@ -52,31 +67,47 @@ def _fetch_page(url: str) -> str:
     soup = BeautifulSoup(resp.text, "html.parser")
     for tag in soup(["script", "style", "nav", "footer", "header", "aside", "form", "button"]):
         tag.decompose()
-    # Prefer article/main body if present
     body = soup.find("article") or soup.find("main") or soup.find("body") or soup
     text = body.get_text(separator=" ", strip=True)
     text = re.sub(r"\s{2,}", " ", text)
     return text[:MAX_PAGE_CHARS]
 
 
+def _fetch_parallel(urls: list[str]) -> list[tuple[str, str]]:
+    """Fetch multiple URLs in parallel. Returns list of (url, content)."""
+    results = [None] * len(urls)
+
+    def _worker(i: int, url: str) -> None:
+        try:
+            results[i] = (url, _fetch_page(url))
+        except Exception:
+            results[i] = None
+
+    threads = [threading.Thread(target=_worker, args=(i, u)) for i, u in enumerate(urls)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=SEARCH_TIMEOUT + 1)
+
+    return [r for r in results if r is not None]
+
+
 def web_lookup(query: str) -> str:
-    """Search DuckDuckGo and fetch the top result page. Returns text for LLM context."""
+    """Search DuckDuckGo, fetch the top pages in parallel, and return combined context for the LLM."""
     snippets = _ddg_snippets(query)
     if not snippets:
         return ""
 
-    lines = [f'Web search: "{query}"\n']
+    lines = [f'Web search: "{query}"\n', "Search result previews:"]
     for i, r in enumerate(snippets, 1):
         lines.append(f"{i}. {r['title']}\n   {r['snippet']}")
 
-    # Fetch full content from the top result
-    top_url = snippets[0]["url"]
-    if top_url:
-        try:
-            page_text = _fetch_page(top_url)
-            lines.append(f"\n--- Full content from {top_url} ---\n{page_text}")
-        except Exception:
-            pass  # snippets alone are sufficient
+    # Fetch up to MAX_PAGES full pages in parallel
+    fetchable = [s["url"] for s in snippets if _should_fetch(s["url"])][:MAX_PAGES]
+    if fetchable:
+        pages = _fetch_parallel(fetchable)
+        for url, content in pages:
+            lines.append(f"\n--- Source: {url} ---\n{content}")
 
     return "\n".join(lines)
 
