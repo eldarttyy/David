@@ -189,6 +189,12 @@ conversation: list[dict] = []  # [{"role": "user"|"assistant", "content": str}, 
 _anthropic_client = None
 _gemini_client = None
 _groq_client = None
+_current_web_context: str | None = None  # injected into system prompt after a web search
+
+
+def set_web_context(content: str | None) -> None:
+    global _current_web_context
+    _current_web_context = content
 
 
 def _get_anthropic():
@@ -271,6 +277,8 @@ def _build_system_prompt(extra_context: str | None = None) -> str:
     system = SYSTEM_PROMPT
     if facts:
         system += "\n\nLong-term memory (facts about the user):\n" + "\n".join(f"- {f}" for f in facts)
+    if _current_web_context:
+        system += f"\n\nLatest web search results (use for follow-up questions):\n{_current_web_context}"
     if extra_context:
         system += f"\n\nCurrent context: {extra_context}"
     return system
@@ -456,8 +464,7 @@ def _execute_tool(name: str, args: dict, transcript: str) -> str:
         return f"Opening {app}."
     if name == "web_search":
         query = args.get("query", "").strip()
-        web_search(query)
-        return f"Searching for {query}."
+        return web_answer(query)
     if name == "play_youtube":
         query = args.get("query", "").strip()
         if youtube_tool:
@@ -530,6 +537,9 @@ def groq_route(transcript: str, extra_context: str | None = None) -> str | None:
                 log("TOOL", f"{tc.function.name}({args})")
                 return _execute_tool(tc.function.name, args, transcript)
             text = (msg.content or "").strip()
+            # When web context is loaded, push Q&A to Stage 3 so it has the full page content.
+            if text and _current_web_context:
+                return None
             return text if text else None
         except Exception as exc:
             err = str(exc)
@@ -803,6 +813,40 @@ def web_search(query: str) -> None:
     query = query.strip()
     log("ACTION", f"Searching the web for: {query}")
     webbrowser.open(f"https://www.google.com/search?q={urllib.parse.quote_plus(query)}")
+
+
+def web_answer(query: str) -> str:
+    """Fetch live web content and synthesize a spoken answer via Groq."""
+    log("ACTION", f"Web lookup: {query}")
+    try:
+        from web_tool import web_lookup
+        content = web_lookup(query)
+    except Exception as exc:
+        log("WARN", f"web_lookup failed: {exc}")
+        content = None
+
+    if not content:
+        web_search(query)
+        return "I couldn't pull live results — I've opened a browser search for you."
+
+    set_web_context(content)
+
+    try:
+        client = _get_groq()
+        system = _build_system_prompt()
+        messages = [{"role": "system", "content": system}] + conversation + [
+            {"role": "user", "content": query}
+        ]
+        resp = client.chat.completions.create(
+            model=GROQ_MODEL,
+            messages=messages,
+            max_tokens=200,
+        )
+        return resp.choices[0].message.content.strip() or "Found results but couldn't summarize them."
+    except Exception as exc:
+        log("WARN", f"web_answer synthesis failed: {exc}")
+        web_search(query)
+        return "Had trouble summarizing the results — opening a browser search."
 
 
 def time_context(transcript: str) -> str | None:
