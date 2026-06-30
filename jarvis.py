@@ -90,7 +90,7 @@ except Exception:
 
 load_dotenv()
 
-VOICE_THRESHOLD = float(os.getenv("VOICE_THRESHOLD", "0.75"))
+VOICE_THRESHOLD = float(os.getenv("VOICE_THRESHOLD", "0.75"))  # must be after load_dotenv()
 
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
@@ -178,6 +178,7 @@ MEMORY_TURNS = 10  # remember the last 10 user+assistant exchanges
 MEMORY_DIR = os.path.expanduser("~/.jarvis")
 CONVERSATION_FILE = os.path.join(MEMORY_DIR, "conversation.json")
 FACTS_FILE = os.path.join(MEMORY_DIR, "memory.json")
+SETTINGS_FILE = os.path.join(MEMORY_DIR, "settings.json")
 
 # ----------------------------------------------------------------------------
 # Status logging
@@ -226,7 +227,9 @@ _anthropic_client = None
 _gemini_client = None
 _groq_client = None
 _current_web_context: str | None = None  # injected into system prompt after a web search
-_active_personality: str = PERSONALITY  # can be changed at runtime via voice command
+_active_personality: str = PERSONALITY  # authoritative at runtime; loaded from settings in main()
+_speak_lock = threading.Lock()           # prevents reminder thread and main loop from speaking simultaneously
+_announced_reminders: set[str] = set()  # event IDs already announced this session
 
 
 def set_web_context(content: str | None) -> None:
@@ -290,6 +293,23 @@ def save_conversation() -> None:
         log("WARN", f"Could not save conversation: {exc}")
 
 
+def load_settings() -> dict:
+    try:
+        with open(SETTINGS_FILE) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_settings(settings: dict) -> None:
+    try:
+        os.makedirs(MEMORY_DIR, exist_ok=True)
+        with open(SETTINGS_FILE, "w") as f:
+            json.dump(settings, f, indent=2)
+    except Exception as exc:
+        log("WARN", f"Could not save settings: {exc}")
+
+
 _PROFILE_CATEGORIES = ("personal", "dietary", "work", "preferences", "relationships", "travel", "habits", "misc")
 
 
@@ -344,6 +364,9 @@ def set_personality(style: str) -> str:
         known = ", ".join(k for k in PERSONALITY_STYLES if k != "default")
         return f"Unknown personality '{style}'. Available: default, {known}."
     _active_personality = style
+    settings = load_settings()
+    settings["personality"] = style
+    save_settings(settings)
     label = "default" if style == "default" else style
     return f"Switched to {label} personality."
 
@@ -732,14 +755,15 @@ def _ask_ollama(extra_context: str | None) -> str:
 def speak(text: str) -> None:
     if not text:
         return
-    if VOICE == "macos":
-        _speak_macos(text)
-    else:
-        try:
-            _speak_elevenlabs(text)
-        except Exception as exc:  # network/auth/etc — fall back so the user still hears something
-            log("WARN", f"ElevenLabs failed ({exc}); falling back to macOS voice")
+    with _speak_lock:
+        if VOICE == "macos":
             _speak_macos(text)
+        else:
+            try:
+                _speak_elevenlabs(text)
+            except Exception as exc:  # network/auth/etc — fall back so the user still hears something
+                log("WARN", f"ElevenLabs failed ({exc}); falling back to macOS voice")
+                _speak_macos(text)
 
 
 def _speak_elevenlabs(text: str) -> None:
@@ -1317,6 +1341,30 @@ def route_command(transcript: str) -> str | None:
     if re.search(r"\bwhat(?:'s| is)(?: (?:the|your))? (?:current )?personality\b", t):
         return f"Current personality is {_active_personality}."
 
+    # --- Capability overview ---
+    if re.search(r"\bwhat can you do\b|\bwhat are your (?:skills|capabilities|features|abilities)\b|\bhelp\b.*\bcommands?\b|\bwhat do you (?:support|know how to do)\b", t):
+        parts = ["I can"]
+        parts.append("play and control Spotify")
+        if lg_tv:
+            parts.append("control your LG TV")
+        if ps5:
+            parts.append("control your PS5")
+        if calendar_tool:
+            parts.append("manage your Google Calendar")
+        if tasks_tool:
+            parts.append("manage your tasks")
+        if youtube_tool:
+            parts.append("play YouTube on your TV")
+        if notion_tool:
+            parts.append("search your Notion notes")
+        if data_tool:
+            parts.append("search your local data files")
+        parts.append("search the web")
+        parts.append("lock your screen")
+        parts.append("answer general questions")
+        parts.append(f"and switch between personality styles — currently set to {_active_personality}")
+        return ", ".join(parts) + "."
+
     if re.search(r"\b(lock|lock the screen|lock my screen|lock the mac|lock my mac)\b", t):
         lock_screen()
         return "Locking your screen."
@@ -1571,6 +1619,7 @@ def handle_command(command: str, whisper: WhisperModel, pa: pyaudio.PyAudio, pcm
         if result is not None:
             remember("user", command)
             remember("assistant", result)
+            extract_facts_async(command, result)
             log("JARVIS", result)
             speak(result)
             return
@@ -1581,9 +1630,46 @@ def handle_command(command: str, whisper: WhisperModel, pa: pyaudio.PyAudio, pcm
     speak(reply)
 
 
+def reminder_loop() -> None:
+    """Background thread: speak upcoming calendar events ~5 minutes before they start."""
+    if calendar_tool is None:
+        return
+    while True:
+        try:
+            events = calendar_tool.get_events(0) + calendar_tool.get_events(1)
+            now = datetime.now().astimezone()
+            for e in events:
+                event_id = e.get("id", "")
+                if not event_id or event_id in _announced_reminders:
+                    continue
+                start_str = e["start"].get("dateTime")
+                if not start_str:
+                    continue
+                from dateutil import parser as dateparser
+                start_dt = dateparser.parse(start_str)
+                mins_away = (start_dt - now).total_seconds() / 60
+                if 4 <= mins_away <= 6:
+                    title = e.get("summary", "an event")
+                    msg = f"Heads up — {title} starts in 5 minutes."
+                    log("REMINDER", msg)
+                    speak(msg)
+                    _announced_reminders.add(event_id)
+        except Exception as exc:
+            log("WARN", f"Reminder check failed: {exc}")
+        time.sleep(60)
+
+
 def main() -> None:
+    global _active_personality
     check_config()
     load_conversation()
+
+    # Restore saved settings (personality, etc.)
+    settings = load_settings()
+    saved_personality = settings.get("personality", PERSONALITY)
+    if saved_personality in PERSONALITY_STYLES:
+        _active_personality = saved_personality
+    log("BOOT", f"Personality: {_active_personality}")
 
     log("BOOT", f"Wake engine: {WAKE_ENGINE} | Brain: {BRAIN} | Voice: {VOICE}")
 
@@ -1610,6 +1696,8 @@ def main() -> None:
         wake_name = WAKE_WORD
 
     log("BOOT", f"Ready. Say '{wake_name}' to wake me.")
+
+    threading.Thread(target=reminder_loop, daemon=True).start()
 
     try:
         while True:

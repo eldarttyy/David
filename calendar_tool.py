@@ -159,8 +159,9 @@ def delete_event_by_query(text: str, day_offset: int = 0) -> str:
             titles = ", ".join(f"'{e.get('summary', 'Untitled')}'" for e in matched)
             return f"I found multiple matches: {titles}. Be more specific."
 
-    # Nothing matched — fall back to deleting all events on that day
-    return delete_events(day_offset)
+    # Nothing matched — tell the user rather than silently wiping the day
+    titles = ", ".join(f"'{e.get('summary', 'Untitled')}'" for e in events)
+    return f"I couldn't find a specific match. Your events {label} are: {titles}. Say 'delete all my events' to remove them all."
 
 
 def parse_and_create(text: str) -> str:
