@@ -14,6 +14,9 @@ _DIR = os.path.dirname(os.path.abspath(__file__))
 SCOPES = [
     "https://www.googleapis.com/auth/calendar",
     "https://www.googleapis.com/auth/tasks",
+    "https://www.googleapis.com/auth/drive.file",
+    "https://www.googleapis.com/auth/spreadsheets",
+    "https://www.googleapis.com/auth/gmail.modify",
 ]
 CREDS_FILE = os.path.join(_DIR, "credentials.json")
 TOKEN_FILE = os.path.join(_DIR, "token.json")
@@ -28,6 +31,9 @@ def get_credentials() -> Credentials:
     creds = None
     if os.path.exists(TOKEN_FILE):
         creds = Credentials.from_authorized_user_file(TOKEN_FILE, SCOPES)
+        # Force re-auth if the stored token is missing any required scope.
+        if creds and creds.scopes and not set(SCOPES).issubset(set(creds.scopes)):
+            creds = None
     if not creds or not creds.valid:
         if creds and creds.expired and creds.refresh_token:
             creds.refresh(Request())

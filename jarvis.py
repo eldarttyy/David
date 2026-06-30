@@ -70,6 +70,21 @@ except Exception:
     notion_tool = None
 
 try:
+    import sheets_tool  # Google Sheets — log expenses, habits, workouts
+except Exception:
+    sheets_tool = None
+
+try:
+    import drive_tool  # Google Drive file storage
+except Exception:
+    drive_tool = None
+
+try:
+    import gmail_tool  # Gmail — read, draft, send emails
+except Exception:
+    gmail_tool = None
+
+try:
     from resemblyzer import VoiceEncoder, preprocess_wav
     import numpy as np
     _voice_encoder = VoiceEncoder()
@@ -228,6 +243,7 @@ _gemini_client = None
 _groq_client = None
 _current_web_context: str | None = None  # injected into system prompt after a web search
 _active_personality: str = PERSONALITY  # authoritative at runtime; loaded from settings in main()
+_last_response: str = ""                 # last thing Jarvis said; used by "save this to Drive"
 _speak_lock = threading.Lock()           # prevents reminder thread and main loop from speaking simultaneously
 _announced_reminders: set[str] = set()  # event IDs already announced this session
 
@@ -570,6 +586,56 @@ GROQ_TOOLS = [
             "query": {"type": "string", "description": "Keywords to search in Notion."},
         }, "required": ["query"]},
     }},
+    {"type": "function", "function": {
+        "name": "drive_action",
+        "description": (
+            "Save content or a note to Google Drive, list saved Drive files, "
+            "or retrieve/read a file from Drive. Use when the user says 'save this to Drive', "
+            "'save a note', 'show my Drive files', 'list my files on Drive', "
+            "'read my note from Drive', 'open from Drive', etc."
+        ),
+        "parameters": {"type": "object", "properties": {
+            "command": {"type": "string", "description": "Full original user command for Drive."},
+        }, "required": ["command"]},
+    }},
+    {"type": "function", "function": {
+        "name": "gmail_action",
+        "description": (
+            "Read, summarize, search, draft, or send emails via Gmail. "
+            "Use for: 'summarize my emails', 'do I have unread emails', 'check my inbox', "
+            "'draft an email to X about Y', 'send an email to X saying Y', 'find emails from X'."
+        ),
+        "parameters": {"type": "object", "properties": {
+            "command": {"type": "string", "description": "Full original user command for Gmail."},
+        }, "required": ["command"]},
+    }},
+    {"type": "function", "function": {
+        "name": "sheets_log",
+        "description": (
+            "Log personal tracking data to Google Sheets. "
+            "Use for expenses/spending ('spent $45 on groceries', 'coffee was $6'), "
+            "habits ('mark meditation as done', 'I skipped my run today'), "
+            "or workouts ('did 3 sets of 10 pull-ups', 'ran 30 minutes'). "
+            "Use this instead of web_search for any personal logging request."
+        ),
+        "parameters": {"type": "object", "properties": {
+            "type": {"type": "string", "description": "One of: expense, habit, workout"},
+            "command": {"type": "string", "description": "Full original user command to parse."},
+        }, "required": ["type", "command"]},
+    }},
+    {"type": "function", "function": {
+        "name": "sheets_query",
+        "description": (
+            "Read and analyze personal tracked data from Google Sheets. "
+            "Use when the user asks questions like 'how much did I spend this week', "
+            "'did I do meditation yesterday', 'show my workout history', "
+            "'what's my total spending on food', 'how consistent am I with habits'."
+        ),
+        "parameters": {"type": "object", "properties": {
+            "sheet": {"type": "string", "description": "One of: Expenses, Habits, Workouts"},
+            "question": {"type": "string", "description": "What the user wants to know."},
+        }, "required": ["sheet", "question"]},
+    }},
 ]
 
 
@@ -629,6 +695,33 @@ def _execute_tool(name: str, args: dict, transcript: str) -> str:
             return str(e)
         except Exception as e:
             return f"Notion error: {e}"
+    if name == "drive_action":
+        result = handle_drive_intent(args.get("command", transcript))
+        return result or "Couldn't handle that Drive command."
+    if name == "gmail_action":
+        result = handle_gmail_intent(args.get("command", transcript))
+        return result or "Couldn't handle that Gmail command."
+    if name == "sheets_log":
+        if sheets_tool is None:
+            return "Sheets tool isn't available. Make sure google-api-python-client is installed."
+        kind = args.get("type", "").lower()
+        command = args.get("command", transcript)
+        try:
+            if kind == "expense":
+                return sheets_tool.log_expense(command)
+            if kind == "habit":
+                return sheets_tool.log_habit(command)
+            if kind == "workout":
+                return sheets_tool.log_workout(command)
+            return "Unknown log type. Say expense, habit, or workout."
+        except sheets_tool.SheetsError as e:
+            return str(e)
+    if name == "sheets_query":
+        if sheets_tool is None:
+            return "Sheets tool isn't available."
+        sheet = args.get("sheet", "Expenses")
+        question = args.get("question", transcript)
+        return sheets_answer(sheet, question)
     return "Unknown tool."
 
 
@@ -1051,6 +1144,65 @@ def data_answer(question: str) -> str:
         return "I found relevant records but had trouble summarizing them."
 
 
+def sheets_answer(sheet: str, question: str) -> str:
+    """Read a Google Sheet and synthesize a spoken answer via Groq."""
+    if sheets_tool is None:
+        return "Sheets tool isn't available."
+    log("ACTION", f"Sheets query: {sheet} — {question}")
+    try:
+        content = sheets_tool.get_sheet_summary(sheet)
+    except sheets_tool.SheetsError as e:
+        return str(e)
+    if content.startswith("No data") or content.startswith("Unknown"):
+        return content
+
+    set_web_context(content)
+    try:
+        client = _get_groq()
+        system = _build_system_prompt()
+        messages = [{"role": "system", "content": system}] + conversation + [
+            {"role": "user", "content": question}
+        ]
+        resp = client.chat.completions.create(
+            model=GROQ_MODEL,
+            messages=messages,
+            max_tokens=200,
+        )
+        return resp.choices[0].message.content.strip() or "I found data but couldn't summarize it."
+    except Exception as exc:
+        log("WARN", f"sheets_answer synthesis failed: {exc}")
+        return "I found data but had trouble summarizing it."
+
+
+def gmail_answer(emails: list, question: str) -> str:
+    """Synthesize a spoken email summary via Groq."""
+    if gmail_tool is None:
+        return "Gmail tool isn't available."
+    content = gmail_tool.format_emails_for_llm(emails)
+    if not content:
+        return "No emails to summarize."
+    synthesis_system = (
+        "You are a personal assistant reading the user's emails aloud. "
+        "Summarize each email in one concise sentence: who it's from and the key point. "
+        "Be brief — this will be spoken, not read. No greetings or sign-offs. "
+        "If there are many, group similar topics together."
+    )
+    try:
+        client = _get_groq()
+        resp = client.chat.completions.create(
+            model=GROQ_MODEL,
+            messages=[
+                {"role": "system", "content": synthesis_system + "\n\nEmails:\n" + content},
+                {"role": "user", "content": question},
+            ],
+            max_tokens=300,
+        )
+        return resp.choices[0].message.content.strip() or "Got emails but couldn't summarize them."
+    except Exception as exc:
+        log("WARN", f"gmail_answer synthesis failed: {exc}")
+        return gmail_tool.format_unread_brief(emails)
+
+
 def time_context(transcript: str) -> str | None:
     """If the user asked about the time/date, return a context string for Claude."""
     lowered = transcript.lower()
@@ -1317,6 +1469,111 @@ def handle_tasks_intent(transcript: str) -> str | None:
         return f"Tasks error: {e}"
 
 
+def handle_drive_intent(transcript: str) -> str | None:
+    if drive_tool is None:
+        return None
+    t = transcript.lower().strip().rstrip(".!?")
+    if "drive" not in t and "google drive" not in t:
+        return None
+    try:
+        # "list / show my drive files" / "what's on my drive"
+        if re.search(r"\b(list|show|what.s on|what is on)\b.*\bdrive\b", t):
+            files = drive_tool.list_files()
+            return drive_tool.format_file_list(files)
+        # "save this / save that to drive"
+        if re.search(r"\bsave\s+(this|that)\b", t):
+            if not _last_response:
+                return "There's nothing to save yet."
+            from datetime import datetime as _dt
+            fname = "jarvis_response_" + _dt.now().strftime("%Y-%m-%d_%H-%M") + ".txt"
+            return drive_tool.upload_text(_last_response, fname)
+        # "save a note: ..." / "save note ..."
+        note_m = re.search(r"\bsave\s+(?:a\s+)?note[:\s]+(.+)", transcript, re.I)
+        if note_m:
+            content = note_m.group(1).strip()
+            slug = re.sub(r"[^\w\s-]", "", content[:40]).strip().replace(" ", "_")
+            from datetime import datetime as _dt
+            fname = f"note_{slug}_{_dt.now().strftime('%Y-%m-%d')}.txt"
+            return drive_tool.upload_text(content, fname)
+        # "read / open [filename] from drive"
+        read_m = re.search(r"\b(?:read|open|get|fetch)\s+(.+?)\s+from\s+(?:my\s+)?drive\b", transcript, re.I)
+        if read_m:
+            return drive_tool.download_text(read_m.group(1).strip())
+        # "delete [filename] from drive"
+        del_m = re.search(r"\bdelete\s+(.+?)\s+from\s+(?:my\s+)?drive\b", transcript, re.I)
+        if del_m:
+            return drive_tool.delete_file(del_m.group(1).strip())
+    except drive_tool.DriveError as e:
+        return str(e)
+    except Exception as e:
+        return f"Drive error: {e}"
+    return None
+
+
+def handle_gmail_intent(transcript: str) -> str | None:
+    if gmail_tool is None:
+        return None
+    t = transcript.lower().strip().rstrip(".!?")
+    email_words = ("email", "emails", "inbox", "unread", "gmail", "mail", "message", "messages")
+    compose_words = ("draft", "compose")
+    send_words = ("send an email", "send email", "write an email", "write to")
+    if not (any(w in t for w in email_words) or
+            any(w in t for w in compose_words) or
+            any(w in t for w in send_words)):
+        return None
+    try:
+        # "how many unread" / "do I have emails" / "check my inbox" / "any new emails"
+        if re.search(r"\b(how many|do i have|any|check|new)\b.*\b(email|inbox|unread|message)\b", t):
+            n = gmail_tool.count_unread()
+            if n == 0:
+                return "Your inbox is clear — no unread emails."
+            emails = gmail_tool.get_unread(max_results=5)
+            return gmail_tool.format_unread_brief(emails)
+
+        # "summarize / read my emails" / "what are my unread emails"
+        if re.search(r"\b(summarize|summary|read|what.s in|what are|tell me about)\b.*\b(email|inbox|unread|message)\b", t):
+            emails = gmail_tool.get_unread(max_results=5)
+            if not emails:
+                return "No unread emails."
+            return gmail_answer(emails, transcript)
+
+        # "find emails from X" / "search emails for X"
+        search_m = (
+            re.search(r"\b(?:find|search|look for)\b.*\bemail[s]?\b.*\bfor\s+(.+)", t) or
+            re.search(r"\bemail[s]?\b.*\bfrom\s+([\w]+(?:\s+[\w]+)?)\b", t)
+        )
+        if search_m:
+            query = search_m.group(1).strip()
+            emails = gmail_tool.search_emails(query)
+            if not emails:
+                return f"No emails found matching '{query}'."
+            return gmail_answer(emails, transcript)
+
+        # "send an email to X saying Y" (explicit send, no draft keyword)
+        if re.search(r"\b(send|write to)\b", t) and not re.search(r"\bdraft\b", t):
+            parsed = gmail_tool.parse_compose_command(transcript)
+            if not parsed.get("to"):
+                return "Who should I send the email to?"
+            return gmail_tool.send_email(
+                parsed["to"], parsed.get("subject", "(no subject)"), parsed.get("body", "")
+            )
+
+        # "draft an email to X about Y" / "compose a message to X"
+        if re.search(r"\b(draft|compose)\b", t):
+            parsed = gmail_tool.parse_compose_command(transcript)
+            if not parsed.get("to"):
+                return "Who should I draft the email to?"
+            return gmail_tool.create_draft(
+                parsed["to"], parsed.get("subject", "(no subject)"), parsed.get("body", "")
+            )
+
+    except gmail_tool.GmailError as e:
+        return str(e)
+    except Exception as e:
+        return f"Gmail error: {e}"
+    return None
+
+
 def route_command(transcript: str) -> str | None:
     """Try to handle the utterance as a device/Mac command. Returns a spoken
     confirmation if handled, else None (so it goes to the conversational brain)."""
@@ -1329,6 +1586,14 @@ def route_command(transcript: str) -> str | None:
         return spoken
 
     spoken = handle_tasks_intent(transcript)
+    if spoken is not None:
+        return spoken
+
+    spoken = handle_drive_intent(transcript)
+    if spoken is not None:
+        return spoken
+
+    spoken = handle_gmail_intent(transcript)
     if spoken is not None:
         return spoken
 
@@ -1357,8 +1622,14 @@ def route_command(transcript: str) -> str | None:
             parts.append("play YouTube on your TV")
         if notion_tool:
             parts.append("search your Notion notes")
+        if gmail_tool:
+            parts.append("read, summarize, draft, and send emails")
+        if drive_tool:
+            parts.append("save and retrieve files on Google Drive")
         if data_tool:
             parts.append("search your local data files")
+        if sheets_tool:
+            parts.append("log and analyze your expenses, habits, and workouts in Google Sheets")
         parts.append("search the web")
         parts.append("lock your screen")
         parts.append("answer general questions")
@@ -1604,10 +1875,13 @@ def handle_command(command: str, whisper: WhisperModel, pa: pyaudio.PyAudio, pcm
 
     log("HEARD", command)
 
+    global _last_response
+
     # Stage 1: regex fast-path — zero latency, no API call
     action = route_command(command)
     if action is not None:
         log("JARVIS", action)
+        _last_response = action
         speak(action)
         return
 
@@ -1621,12 +1895,14 @@ def handle_command(command: str, whisper: WhisperModel, pa: pyaudio.PyAudio, pcm
             remember("assistant", result)
             extract_facts_async(command, result)
             log("JARVIS", result)
+            _last_response = result
             speak(result)
             return
 
     # Stage 3: full conversational brain for pure Q&A
     reply = ask_claude(command, extra_context=context)
     log("JARVIS", reply)
+    _last_response = reply
     speak(reply)
 
 
