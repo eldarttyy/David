@@ -17,6 +17,7 @@ Stop with: Ctrl-C
 import os
 import re
 import sys
+import json
 import time
 import wave
 import struct
@@ -138,6 +139,10 @@ SYSTEM_PROMPT = (
 
 MEMORY_TURNS = 10  # remember the last 10 user+assistant exchanges
 
+MEMORY_DIR = os.path.expanduser("~/.jarvis")
+CONVERSATION_FILE = os.path.join(MEMORY_DIR, "conversation.json")
+FACTS_FILE = os.path.join(MEMORY_DIR, "memory.json")
+
 # ----------------------------------------------------------------------------
 # Status logging
 # ----------------------------------------------------------------------------
@@ -215,6 +220,101 @@ def remember(role: str, content: str) -> None:
     max_messages = MEMORY_TURNS * 2
     if len(conversation) > max_messages:
         del conversation[: len(conversation) - max_messages]
+    save_conversation()
+
+
+def load_conversation() -> None:
+    global conversation
+    if not os.path.exists(CONVERSATION_FILE):
+        return
+    try:
+        with open(CONVERSATION_FILE) as f:
+            data = json.load(f)
+        msgs = data.get("messages", [])
+        max_messages = MEMORY_TURNS * 2
+        conversation = msgs[-max_messages:]
+        log("MEMORY", f"Loaded {len(conversation)} messages from previous session")
+    except Exception as exc:
+        log("WARN", f"Could not load conversation history: {exc}")
+
+
+def save_conversation() -> None:
+    try:
+        os.makedirs(MEMORY_DIR, exist_ok=True)
+        with open(CONVERSATION_FILE, "w") as f:
+            json.dump({"messages": conversation}, f)
+    except Exception as exc:
+        log("WARN", f"Could not save conversation: {exc}")
+
+
+def load_facts() -> list[str]:
+    if not os.path.exists(FACTS_FILE):
+        return []
+    try:
+        with open(FACTS_FILE) as f:
+            return json.load(f).get("facts", [])
+    except Exception:
+        return []
+
+
+def save_facts(facts: list[str]) -> None:
+    try:
+        os.makedirs(MEMORY_DIR, exist_ok=True)
+        with open(FACTS_FILE, "w") as f:
+            json.dump({"facts": facts}, f, indent=2)
+    except Exception as exc:
+        log("WARN", f"Could not save facts: {exc}")
+
+
+def _build_system_prompt(extra_context: str | None = None) -> str:
+    facts = load_facts()
+    system = SYSTEM_PROMPT
+    if facts:
+        system += "\n\nLong-term memory (facts about the user):\n" + "\n".join(f"- {f}" for f in facts)
+    if extra_context:
+        system += f"\n\nCurrent context: {extra_context}"
+    return system
+
+
+def extract_facts_async(user_text: str, assistant_reply: str) -> None:
+    """Run fact extraction in a background thread so it adds zero latency."""
+    if not GROQ_API_KEY:
+        return
+
+    def _run() -> None:
+        try:
+            existing = load_facts()
+            existing_str = "\n".join(f"- {f}" for f in existing) if existing else "(none yet)"
+            prompt = (
+                "You are a memory extraction assistant. "
+                "Given a user message and assistant reply, extract any NEW persistent facts about the user "
+                "(name, preferences, relationships, habits, locations, recurring projects). "
+                "Return ONLY a JSON array of short fact strings, e.g. [\"Prefers jazz\", \"Works in ML\"]. "
+                "Omit transient info (current time, one-off tasks). "
+                "Return [] if nothing new was learned.\n\n"
+                f"Already known:\n{existing_str}\n\n"
+                f"User: {user_text}\n"
+                f"Assistant: {assistant_reply}"
+            )
+            client = _get_groq()
+            resp = client.chat.completions.create(
+                model=GROQ_ROUTER_MODEL,
+                messages=[{"role": "user", "content": prompt}],
+                max_tokens=200,
+                temperature=0.0,
+            )
+            text = (resp.choices[0].message.content or "").strip()
+            # strip markdown code fences if present
+            text = re.sub(r"^```[a-z]*\n?|\n?```$", "", text).strip()
+            new_facts = json.loads(text)
+            if isinstance(new_facts, list) and new_facts:
+                existing.extend(new_facts)
+                save_facts(existing)
+                log("MEMORY", f"Learned: {new_facts}")
+        except Exception as exc:
+            log("WARN", f"Fact extraction failed: {exc}")
+
+    threading.Thread(target=_run, daemon=True).start()
 
 
 def ask_claude(user_text: str, extra_context: str | None = None) -> str:
@@ -229,6 +329,7 @@ def ask_claude(user_text: str, extra_context: str | None = None) -> str:
     else:
         reply = _ask_anthropic(extra_context)
     remember("assistant", reply)
+    extract_facts_async(user_text, reply)
     return reply
 
 
@@ -381,9 +482,7 @@ def _execute_tool(name: str, args: dict, transcript: str) -> str:
 def _ask_groq(extra_context: str | None) -> str:
     """Conversational reply using the full 70b model."""
     client = _get_groq()
-    system = SYSTEM_PROMPT
-    if extra_context:
-        system = f"{SYSTEM_PROMPT}\n\nCurrent context: {extra_context}"
+    system = _build_system_prompt(extra_context)
     messages = [{"role": "system", "content": system}] + conversation
     response = client.chat.completions.create(
         model=GROQ_MODEL,
@@ -420,7 +519,6 @@ def groq_route(transcript: str, extra_context: str | None = None) -> str | None:
             msg = response.choices[0].message
             if msg.tool_calls:
                 tc = msg.tool_calls[0]
-                import json
                 try:
                     args = json.loads(tc.function.arguments) if tc.function.arguments else {}
                 except json.JSONDecodeError:
@@ -436,7 +534,7 @@ def groq_route(transcript: str, extra_context: str | None = None) -> str | None:
         except Exception as exc:
             err = str(exc)
             if "tool_use_failed" in err and attempt == 0:
-                log("WARN", "Tool call malformed, retrying...")
+                log("WARN", "Tool call malformed, retrying ...")
                 continue
             log("WARN", f"Groq router failed ({err[:80]}), falling back")
             return None
@@ -445,9 +543,7 @@ def groq_route(transcript: str, extra_context: str | None = None) -> str | None:
 
 def _ask_anthropic(extra_context: str | None) -> str:
     client = _get_anthropic()
-    system = SYSTEM_PROMPT
-    if extra_context:
-        system = f"{SYSTEM_PROMPT}\n\nCurrent context: {extra_context}"
+    system = _build_system_prompt(extra_context)
 
     response = client.messages.create(
         model=CLAUDE_MODEL,
@@ -461,9 +557,7 @@ def _ask_anthropic(extra_context: str | None) -> str:
 
 def _ask_gemini(extra_context: str | None) -> str:
     client = _get_gemini()
-    system = SYSTEM_PROMPT
-    if extra_context:
-        system = f"{SYSTEM_PROMPT}\n\nCurrent context: {extra_context}"
+    system = _build_system_prompt(extra_context)
     # Gemini uses roles "user"/"model"; map our "assistant" -> "model".
     contents = [
         {"role": "model" if m["role"] == "assistant" else "user",
@@ -480,9 +574,7 @@ def _ask_gemini(extra_context: str | None) -> str:
 
 def _ask_ollama(extra_context: str | None) -> str:
     import requests
-    system = SYSTEM_PROMPT
-    if extra_context:
-        system = f"{SYSTEM_PROMPT}\n\nCurrent context: {extra_context}"
+    system = _build_system_prompt(extra_context)
     messages = [{"role": "system", "content": system}] + conversation
     resp = requests.post(
         OLLAMA_URL,
@@ -1262,6 +1354,7 @@ def handle_command(command: str, whisper: WhisperModel, pa: pyaudio.PyAudio, pcm
 
 def main() -> None:
     check_config()
+    load_conversation()
 
     log("BOOT", f"Wake engine: {WAKE_ENGINE} | Brain: {BRAIN} | Voice: {VOICE}")
 
