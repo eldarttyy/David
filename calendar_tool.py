@@ -103,6 +103,11 @@ def create_event(summary: str, start_dt: datetime, duration_minutes: int = 60, d
     return reply
 
 
+def is_wipe_all_query(text: str) -> bool:
+    """True if text asks to delete every event on a day, e.g. 'clear everything'."""
+    return bool(re.search(r"\b(all|everything|entire|whole)\b", text, re.I))
+
+
 def delete_events(day_offset: int = 0) -> str:
     service = _get_service()
     events = get_events(day_offset)
@@ -120,7 +125,7 @@ def delete_event_by_query(text: str, day_offset: int = 0) -> str:
     label = "today" if day_offset == 0 else "tomorrow"
 
     # "clear everything", "delete all" → nuke the whole day
-    if re.search(r"\b(all|everything|entire|whole)\b", text, re.I):
+    if is_wipe_all_query(text):
         return delete_events(day_offset)
 
     events = get_events(day_offset)
@@ -171,24 +176,55 @@ def parse_and_create(text: str) -> str:
     # strip common prefixes
     text = re.sub(r"(?i)^(add|schedule|create|set up|put)\s+(a\s+|an\s+)?", "", text).strip()
 
-    # extract description — anything after a comma or 'note:' or 'description:'
+    # extract description — anything after 'marked as', 'note:', or 'description:'
     description = ""
-    desc_match = re.search(r"[,;]\s*(.+)$", text, re.I)
+    desc_match = re.search(r"\bmarked\s+as\s+(.+)$", text, re.I)
     if not desc_match:
         desc_match = re.search(r"(?:note|description)[:\s]+(.+)$", text, re.I)
     if desc_match:
         description = desc_match.group(1).strip()
         text = text[:desc_match.start()].strip()
 
-    # extract time
-    time_match = re.search(r"\bat\s+(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\b", text, re.I)
     day_offset = 0
     if re.search(r"\btomorrow\b", text, re.I):
         day_offset = 1
 
+    # Try "from X to Y" / "X to Y" range first
+    range_match = re.search(
+        r"\bfrom\s+(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\s+to\s+(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\b",
+        text, re.I)
+    if not range_match:
+        range_match = re.search(
+            r"\b(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\s+to\s+(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\b",
+            text, re.I)
+
+    if range_match:
+        start_raw = range_match.group(1).strip()
+        end_raw = range_match.group(2).strip()
+        # If start has no am/pm qualifier, inherit it from the end time
+        if not re.search(r"(?:am|pm)", start_raw, re.I):
+            suffix_m = re.search(r"(am|pm)", end_raw, re.I)
+            if suffix_m:
+                start_raw = start_raw + suffix_m.group(1).lower()
+        parsed_start = dateparser.parse(start_raw, default=now.replace(minute=0, second=0))
+        parsed_end = dateparser.parse(end_raw, default=now.replace(minute=0, second=0))
+        base = now + timedelta(days=day_offset)
+        start_dt = base.replace(hour=parsed_start.hour, minute=parsed_start.minute, second=0, microsecond=0)
+        end_dt = base.replace(hour=parsed_end.hour, minute=parsed_end.minute, second=0, microsecond=0)
+        if end_dt <= start_dt:
+            end_dt += timedelta(days=1)
+        duration_minutes = int((end_dt - start_dt).total_seconds() / 60)
+        title = re.sub(r"\bfrom\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?\s+to\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?\b", "", text, flags=re.I)
+        title = re.sub(r"\b\d{1,2}(?::\d{2})?\s*(?:am|pm)?\s+to\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?\b", "", title, flags=re.I)
+        title = re.sub(r"\b(tomorrow|today)\b", "", title, flags=re.I).strip().strip(",").strip()
+        title = title.capitalize() or "Event"
+        return create_event(title, start_dt, duration_minutes=duration_minutes, description=description)
+
+    # Fall back to "at X" with default 60-minute duration
+    time_match = re.search(r"\bat\s+(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\b", text, re.I)
     if not time_match:
         raise CalendarError(
-            "I couldn't figure out the time. Try saying 'add a meeting at 3pm' or 'add standup at 9am tomorrow'.")
+            "I couldn't figure out the time. Try saying 'add a meeting at 3pm' or 'schedule a meeting from 6 to 10pm'.")
 
     time_str = time_match.group(1).strip()
     parsed_time = dateparser.parse(time_str, default=now.replace(minute=0, second=0))

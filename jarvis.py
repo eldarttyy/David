@@ -85,6 +85,31 @@ except Exception:
     gmail_tool = None
 
 try:
+    import chat_tool  # Google Chat — send/read messages
+except Exception:
+    chat_tool = None
+
+try:
+    import telegram_tool  # Telegram bot — bidirectional commands
+except Exception:
+    telegram_tool = None
+
+try:
+    import maps_tool  # Google Maps — nearby search, travel time
+except Exception:
+    maps_tool = None
+
+try:
+    import google_assistant_tool  # IFTTT-webhook bridge for Google Assistant routines
+except Exception:
+    google_assistant_tool = None
+
+try:
+    import journal_tool  # daily journal via /j in Telegram
+except Exception:
+    journal_tool = None
+
+try:
     from resemblyzer import VoiceEncoder, preprocess_wav
     import numpy as np
     _voice_encoder = VoiceEncoder()
@@ -174,6 +199,8 @@ SILENCE_THRESHOLD = int(os.getenv("SILENCE_THRESHOLD", "500"))  # RMS below this
 SILENCE_DURATION = float(os.getenv("SILENCE_DURATION", "0.6"))  # seconds of silence that ends a recording
 MAX_RECORD_SECONDS = 15      # hard cap so we never record forever
 
+CHAT_POLL_INTERVAL = int(os.getenv("CHAT_POLL_INTERVAL", "1"))  # seconds between Chat polls
+
 SYSTEM_PROMPT = (
     "You are Jarvis, an ambient, low-latency smart-speaker assistant modeled after Alexa. "
     "Your core objective is to respond naturally to information requests while silently and seamlessly executing automation commands. "
@@ -220,8 +247,8 @@ def is_authorized_speaker(pcm: bytes) -> bool:
         log("VOICE", f"Speaker similarity: {similarity:.2f} (threshold: {VOICE_THRESHOLD})")
         return similarity >= VOICE_THRESHOLD
     except Exception as exc:
-        log("WARN", f"Voice check failed ({exc}), allowing")
-        return True
+        log("WARN", f"Voice check failed ({exc}), denying")
+        return False
     finally:
         try:
             os.remove(path)
@@ -244,8 +271,16 @@ _groq_client = None
 _current_web_context: str | None = None  # injected into system prompt after a web search
 _active_personality: str = PERSONALITY  # authoritative at runtime; loaded from settings in main()
 _last_response: str = ""                 # last thing Jarvis said; used by "save this to Drive"
+_pending_confirmation: dict | None = None  # awaits yes/no before a destructive action runs
 _speak_lock = threading.Lock()           # prevents reminder thread and main loop from speaking simultaneously
 _announced_reminders: set[str] = set()  # event IDs already announced this session
+_response_mode: str = "voice"           # "voice" = terse spoken style | "text" = detailed Telegram style
+
+
+def set_response_mode(mode: str) -> None:
+    """Switch between 'voice' (brief, spoken) and 'text' (detailed, Telegram) response style."""
+    global _response_mode
+    _response_mode = mode
 
 
 def set_web_context(content: str | None) -> None:
@@ -327,22 +362,30 @@ def save_settings(settings: dict) -> None:
 
 
 _PROFILE_CATEGORIES = ("personal", "dietary", "work", "preferences", "relationships", "travel", "habits", "misc")
+_profile_cache: dict | None = None  # in-memory cache; invalidated on save
 
 
 def load_profile() -> dict:
+    global _profile_cache
+    if _profile_cache is not None:
+        return _profile_cache
     if not os.path.exists(FACTS_FILE):
-        return {c: {} for c in _PROFILE_CATEGORIES}
+        _profile_cache = {c: {} for c in _PROFILE_CATEGORIES}
+        return _profile_cache
     try:
         with open(FACTS_FILE) as f:
             data = json.load(f)
         if "facts" in data and "profile" not in data:
-            return _migrate_flat_facts(data["facts"])
+            _profile_cache = _migrate_flat_facts(data["facts"])
+            return _profile_cache
         profile = data.get("profile", {})
         for c in _PROFILE_CATEGORIES:
             profile.setdefault(c, {})
-        return profile
+        _profile_cache = profile
+        return _profile_cache
     except Exception:
-        return {c: {} for c in _PROFILE_CATEGORIES}
+        _profile_cache = {c: {} for c in _PROFILE_CATEGORIES}
+        return _profile_cache
 
 
 def _migrate_flat_facts(facts: list[str]) -> dict:
@@ -355,6 +398,8 @@ def _migrate_flat_facts(facts: list[str]) -> dict:
 
 
 def save_profile(profile: dict) -> None:
+    global _profile_cache
+    _profile_cache = profile  # keep cache in sync
     try:
         os.makedirs(MEMORY_DIR, exist_ok=True)
         with open(FACTS_FILE, "w") as f:
@@ -387,9 +432,24 @@ def set_personality(style: str) -> str:
     return f"Switched to {label} personality."
 
 
+_TEXT_MODE_ADDON = (
+    "CHANNEL OVERRIDE — TEXT MODE (Telegram): You are responding via text message, not voice. "
+    "Ignore the 'concise spoken sentences' rule. Instead: "
+    "Be detailed, precise, and well-structured. "
+    "Use bullet points (•) or numbered lists when presenting multiple items or steps. "
+    "Include specific facts, numbers, dates, and context. "
+    "For summaries, be comprehensive — cover all key points. "
+    "For factual questions, give thorough and accurate answers. "
+    "For comparisons or explanations, use clear structure. "
+    "Only give a short reply when the question genuinely warrants it (e.g. 'what time is it')."
+)
+
+
 def _build_system_prompt(extra_context: str | None = None) -> str:
     profile = load_profile()
     system = SYSTEM_PROMPT
+    if _response_mode == "text":
+        system += f"\n\n{_TEXT_MODE_ADDON}"
     style_prompt = PERSONALITY_STYLES.get(_active_personality, "")
     if style_prompt:
         system += f"\n\n{style_prompt}"
@@ -413,6 +473,9 @@ def _build_system_prompt(extra_context: str | None = None) -> str:
 def extract_facts_async(user_text: str, assistant_reply: str) -> None:
     """Run profile update in a background thread so it adds zero latency."""
     if not GROQ_API_KEY:
+        return
+    # Skip tool confirmations and one-liner results — nothing to learn from "Volume up." or "OK".
+    if len(assistant_reply.strip()) < 60:
         return
 
     def _run() -> None:
@@ -532,7 +595,7 @@ GROQ_TOOLS = [
     }},
     {"type": "function", "function": {
         "name": "play_youtube",
-        "description": "Search and open a YouTube video in the browser.",
+        "description": "Search YouTube and open the top matching video in the browser.",
         "parameters": {"type": "object", "properties": {
             "query": {"type": "string", "description": "Video to search for on YouTube."},
         }, "required": ["query"]},
@@ -610,6 +673,17 @@ GROQ_TOOLS = [
         }, "required": ["command"]},
     }},
     {"type": "function", "function": {
+        "name": "chat_action",
+        "description": (
+            "Send or read Google Chat messages. "
+            "Use for: 'send me a chat message saying X', 'message me on Chat that Y', "
+            "'ping me saying Z', 'what are my recent Chat messages', 'check my Chat'."
+        ),
+        "parameters": {"type": "object", "properties": {
+            "command": {"type": "string", "description": "Full original user command for Chat."},
+        }, "required": ["command"]},
+    }},
+    {"type": "function", "function": {
         "name": "sheets_log",
         "description": (
             "Log personal tracking data to Google Sheets. "
@@ -635,6 +709,18 @@ GROQ_TOOLS = [
             "sheet": {"type": "string", "description": "One of: Expenses, Habits, Workouts"},
             "question": {"type": "string", "description": "What the user wants to know."},
         }, "required": ["sheet", "question"]},
+    }},
+    {"type": "function", "function": {
+        "name": "maps_action",
+        "description": (
+            "Search for nearby places or get travel time/directions using Google Maps. "
+            "Use for: 'what's nearby', 'find coffee shops near me', 'how long to drive to X', "
+            "'how far is X', 'walk time to Y', 'restaurants near [address]', "
+            "'directions to Z', 'how do I get to X'."
+        ),
+        "parameters": {"type": "object", "properties": {
+            "command": {"type": "string", "description": "Full original user command for Maps."},
+        }, "required": ["command"]},
     }},
 ]
 
@@ -677,7 +763,10 @@ def _execute_tool(name: str, args: dict, transcript: str) -> str:
         lock_screen()
         return "Locking your screen."
     if name == "tv_control":
-        result = handle_tv_intent(args.get("command", transcript))
+        # Groq already decided this is a TV command, so use force_tv=True to bypass
+        # the tv_words guard and the "tv in t" power checks. This handles cases like
+        # the user saying "turn on" (without "tv") where Groq infers the TV context.
+        result = handle_tv_intent(transcript, force_tv=True)
         return result or "Couldn't handle that TV command."
     if name == "calendar_action":
         result = handle_calendar_intent(args.get("command", transcript))
@@ -701,6 +790,16 @@ def _execute_tool(name: str, args: dict, transcript: str) -> str:
     if name == "gmail_action":
         result = handle_gmail_intent(args.get("command", transcript))
         return result or "Couldn't handle that Gmail command."
+    if name == "chat_action":
+        if chat_tool is None:
+            return "Google Chat tool is not available."
+        try:
+            result = chat_tool.handle_chat_intent(args.get("command", transcript))
+            return result or "Couldn't handle that Chat command."
+        except chat_tool.ChatError as e:
+            return str(e)
+        except Exception as e:
+            return f"Chat error: {e}"
     if name == "sheets_log":
         if sheets_tool is None:
             return "Sheets tool isn't available. Make sure google-api-python-client is installed."
@@ -722,6 +821,15 @@ def _execute_tool(name: str, args: dict, transcript: str) -> str:
         sheet = args.get("sheet", "Expenses")
         question = args.get("question", transcript)
         return sheets_answer(sheet, question)
+    if name == "maps_action":
+        if maps_tool is None:
+            return "Google Maps tool is not available."
+        try:
+            return maps_tool.handle_maps_intent(args.get("command", transcript))
+        except maps_tool.MapsError as e:
+            return str(e)
+        except Exception as e:
+            return f"Maps error: {e}"
     return "Unknown tool."
 
 
@@ -730,10 +838,11 @@ def _ask_groq(extra_context: str | None) -> str:
     client = _get_groq()
     system = _build_system_prompt(extra_context)
     messages = [{"role": "system", "content": system}] + conversation
+    max_tok = 800 if _response_mode == "text" else 150
     response = client.chat.completions.create(
         model=GROQ_MODEL,
         messages=messages,
-        max_tokens=150,  # voice responses should be short
+        max_tokens=max_tok,
     )
     return response.choices[0].message.content.strip() or "I'm not sure how to respond to that."
 
@@ -783,6 +892,19 @@ def groq_route(transcript: str, extra_context: str | None = None) -> str | None:
                 log("TOOL", f"{tc.function.name}({args})")
                 return _execute_tool(tc.function.name, args, transcript)
             text = (msg.content or "").strip()
+            # Some llama variants output the tool call as raw text instead of tool_calls.
+            # Detect and execute it rather than forwarding the raw JSON to the user.
+            fn_match = re.search(r"<function\((\w+)\)(.*?)</function>", text, re.DOTALL)
+            if fn_match:
+                fn_name = fn_match.group(1)
+                try:
+                    fn_args = json.loads(fn_match.group(2).strip())
+                except (json.JSONDecodeError, ValueError):
+                    fn_args = {}
+                log("TOOL", f"[text-fn] {fn_name}({fn_args})")
+                return _execute_tool(fn_name, fn_args, transcript)
+            if text and re.search(r"<function", text):
+                log("WARN", f"Groq raw text-fn not parsed: {text[:120]!r}")
             # When web context is loaded, push Q&A to Stage 3 so it has the full page content.
             if text and _current_web_context:
                 return None
@@ -1078,15 +1200,29 @@ def web_answer(query: str) -> str:
 
     set_web_context(content)
 
-    synthesis_system = (
-        "You are a research assistant. You have been given web search results from multiple sources. "
-        "Your job: answer the user's question in 2-4 concise spoken sentences using ONLY information "
-        "from the provided sources. "
-        "Discard everything in the sources that is not directly relevant to the question. "
-        "Do not mention the sources by name. Do not say 'according to' or 'the search results show'. "
-        "Just give the answer clearly and directly, as if you already knew it. "
-        "If the sources conflict, mention the most widely agreed-upon fact."
-    )
+    if _response_mode == "text":
+        synthesis_system = (
+            "You are a research assistant. You have been given web search results from multiple sources. "
+            "Provide a detailed, precise, well-structured answer to the user's question using ONLY "
+            "information from the provided sources. "
+            "Include specific facts, numbers, dates, and relevant context. "
+            "Use bullet points or sections to organize the information when it helps clarity. "
+            "Be comprehensive — cover all key points the user needs to know. "
+            "Do not mention the sources by name or say 'according to the search results'. "
+            "Answer directly and thoroughly, as if you are an expert who already knows this."
+        )
+        web_max_tokens = 900
+    else:
+        synthesis_system = (
+            "You are a research assistant. You have been given web search results from multiple sources. "
+            "Your job: answer the user's question in 2-4 concise spoken sentences using ONLY information "
+            "from the provided sources. "
+            "Discard everything in the sources that is not directly relevant to the question. "
+            "Do not mention the sources by name. Do not say 'according to' or 'the search results show'. "
+            "Just give the answer clearly and directly, as if you already knew it. "
+            "If the sources conflict, mention the most widely agreed-upon fact."
+        )
+        web_max_tokens = 250
 
     # Try Groq first (fastest), fall back to configured BRAIN on rate-limit or error.
     if GROQ_API_KEY:
@@ -1099,7 +1235,7 @@ def web_answer(query: str) -> str:
             resp = client.chat.completions.create(
                 model=GROQ_MODEL,
                 messages=messages,
-                max_tokens=250,
+                max_tokens=web_max_tokens,
             )
             return resp.choices[0].message.content.strip() or "Found results but couldn't summarize them."
         except Exception as exc:
@@ -1112,6 +1248,61 @@ def web_answer(query: str) -> str:
         log("WARN", f"Fallback synthesis failed: {exc}")
         web_search(query)
         return "Had trouble summarizing — I've opened a browser search for you."
+
+
+def youtube_summary(query: str) -> str:
+    """Fetch a YouTube video's transcript/description and synthesize a spoken summary."""
+    if youtube_tool is None:
+        return "YouTube tool is not available."
+    log("ACTION", f"YouTube summary: {query}")
+    try:
+        content = youtube_tool.get_video_content(query)
+    except youtube_tool.YouTubeError as e:
+        return str(e)
+    except Exception as e:
+        return f"Couldn't fetch YouTube content: {e}"
+
+    set_web_context(content)
+
+    if _response_mode == "text":
+        synthesis_system = (
+            "You are summarizing a YouTube video. "
+            "Provide a detailed, well-structured summary: what the video is about, its main points "
+            "and arguments, key facts or takeaways, and who would find it useful. "
+            "Use bullet points for the main points. Be comprehensive and precise. "
+            "Do not say 'the transcript says' or 'according to the video'. "
+            "Write as if you watched and analyzed the video yourself."
+        )
+        yt_max_tokens = 700
+    else:
+        synthesis_system = (
+            "You are summarizing a YouTube video for a voice assistant user. "
+            "Give a spoken summary in 3-5 sentences: what the video is about, its main points, "
+            "and who might find it useful. Keep it conversational and concise — no bullet points. "
+            "Do not say 'the transcript says' or 'according to the video'. "
+            "Just speak naturally as if you watched it yourself."
+        )
+        yt_max_tokens = 250
+
+    if GROQ_API_KEY:
+        try:
+            client = _get_groq()
+            messages = [
+                {"role": "system", "content": synthesis_system + "\n\nVideo content:\n" + content},
+                {"role": "user", "content": f"Summarize this video: {query}"},
+            ]
+            resp = client.chat.completions.create(
+                model=GROQ_MODEL,
+                messages=messages,
+                max_tokens=yt_max_tokens,
+            )
+            return resp.choices[0].message.content.strip() or "Found the video but couldn't summarize it."
+        except Exception as exc:
+            log("WARN", f"YouTube summary Groq failed: {exc}")
+    try:
+        return ask_claude(f"Summarize this YouTube video: {query}")
+    except Exception:
+        return "Had trouble summarizing that video."
 
 
 def data_answer(question: str) -> str:
@@ -1268,9 +1459,11 @@ def _reset_tv() -> None:
     _tv_conn = None
 
 
-def handle_tv_intent(transcript: str) -> str | None:
+def handle_tv_intent(transcript: str, force_tv: bool = False) -> str | None:
     """Handle an LG TV command. Returns a spoken confirmation, or None if the
-    utterance isn't a TV command (so it can fall through to other handlers)."""
+    utterance isn't a TV command (so it can fall through to other handlers).
+    force_tv=True bypasses the tv_words guard — used when Groq already confirmed
+    the intent is TV-related."""
     if lg_tv is None:
         return None
 
@@ -1289,8 +1482,11 @@ def handle_tv_intent(transcript: str) -> str | None:
             except ps5.PS5Error as e: return str(e)
         if re.search(r"\b(status|on\?|off\?|running)\b", t):
             return ps5.get_status_str()
-    if not any(w in t for w in tv_words) and not _find_service(t):
+    if not force_tv and not any(w in t for w in tv_words) and not _find_service(t):
         return None  # not TV-related
+    # Explicit Mac/browser target always overrides TV routing ("open YouTube on/in my/the laptop")
+    if re.search(r"\b(?:on|in)\s+(?:(?:my|the|a)\s+)?(?:laptop|mac|computer|browser|phone)\b", t):
+        return None
 
     # --- play a song on the TV's Spotify (Spotify Connect) ---
     if spotify_tv is not None:
@@ -1318,7 +1514,11 @@ def handle_tv_intent(transcript: str) -> str | None:
                 return TV_UNREACHABLE
 
     # --- power on: Wake-on-LAN, needs no live connection ---
-    if re.search(r"\b(turn on|power on|switch on|wake)\b", t) and ("tv" in t or "television" in t):
+    _power_on = (
+        re.search(r"\b(turn on|power on|switch on|wake)\b", t) or
+        re.search(r"\b(turn|switch|power)\s+(?:the\s+)?(?:tv|television)\s+on\b", t)
+    )
+    if _power_on and (force_tv or "tv" in t or "television" in t):
         try:
             lg_tv.LGTV().power_on()
             return "Turning on the TV. Give it a few seconds."
@@ -1363,18 +1563,24 @@ def handle_tv_intent(transcript: str) -> str | None:
         return TV_UNREACHABLE
 
     try:
-        # power off
-        if re.search(r"\b(turn off|power off|switch off|shut off|shut down)\b", t) and \
-           ("tv" in t or "television" in t):
+        # power off — matches "turn off the tv" AND "turn the tv off"
+        _power_off = (
+            re.search(r"\b(turn off|power off|switch off|shut off|shut down)\b", t) or
+            re.search(r"\b(turn|switch|shut|power)\s+(?:the\s+)?(?:tv|television)\s+off\b", t)
+        )
+        if _power_off and (force_tv or "tv" in t or "television" in t):
             tv.power_off()
             _reset_tv()
             return "Turning off the TV."
 
-        # launch a streaming app
+        # launch a streaming app — only when the user mentioned the TV explicitly,
+        # so "open spotify" (no device) falls through to the Mac app handler.
         service = _find_service(t)
         if service and re.search(r"\b(open|launch|watch|put on|stream|play|start|go to)\b", t):
-            tv.launch_app(service)
-            return f"{service.title()} is opening on your TV."
+            if force_tv or "tv" in t or "television" in t:
+                tv.launch_app(service)
+                return f"{service.title()} is opening on your TV."
+            return None
 
         # switch HDMI / input
         m = re.search(r"(hdmi\s*[1-4]|\bav\b)", t)
@@ -1420,6 +1626,15 @@ def handle_calendar_intent(transcript: str) -> str | None:
     try:
         if re.search(r"\b(delete|remove|cancel|clear)\b", t):
             offset = 1 if "tomorrow" in t else 0
+            if calendar_tool.is_wipe_all_query(t):
+                events = calendar_tool.get_events(offset)
+                label = "tomorrow" if offset else "today"
+                if not events:
+                    return f"No events to delete {label}."
+                global _pending_confirmation
+                _pending_confirmation = {"kind": "calendar_wipe", "offset": offset, "expires": time.time() + 30}
+                n = len(events)
+                return f"You have {n} event{'s' if n != 1 else ''} {label}. Say 'yes' to delete them all, or 'no' to cancel."
             return calendar_tool.delete_event_by_query(transcript, offset)
         if re.search(r"\b(add|create|schedule|set up|put)\b", t):
             return calendar_tool.parse_and_create(transcript)
@@ -1554,9 +1769,16 @@ def handle_gmail_intent(transcript: str) -> str | None:
             parsed = gmail_tool.parse_compose_command(transcript)
             if not parsed.get("to"):
                 return "Who should I send the email to?"
-            return gmail_tool.send_email(
-                parsed["to"], parsed.get("subject", "(no subject)"), parsed.get("body", "")
-            )
+            to = parsed["to"]
+            subj = parsed.get("subject", "(no subject)")
+            body = parsed.get("body", "")
+            global _pending_confirmation
+            _pending_confirmation = {
+                "kind": "gmail_send",
+                "to": to, "subject": subj, "body": body,
+                "expires": time.time() + 30,
+            }
+            return f"Ready to send '{subj}' to {to}. Say 'yes' to send or 'no' to cancel."
 
         # "draft an email to X about Y" / "compose a message to X"
         if re.search(r"\b(draft|compose)\b", t):
@@ -1597,6 +1819,11 @@ def route_command(transcript: str) -> str | None:
     if spoken is not None:
         return spoken
 
+    if chat_tool:
+        spoken = chat_tool.handle_chat_intent(transcript)
+        if spoken is not None:
+            return spoken
+
     t = transcript.lower().strip().rstrip(".!?")
 
     # --- Personality switching ---
@@ -1624,12 +1851,16 @@ def route_command(transcript: str) -> str | None:
             parts.append("search your Notion notes")
         if gmail_tool:
             parts.append("read, summarize, draft, and send emails")
+        if chat_tool:
+            parts.append("send and read Google Chat messages")
         if drive_tool:
             parts.append("save and retrieve files on Google Drive")
         if data_tool:
             parts.append("search your local data files")
         if sheets_tool:
             parts.append("log and analyze your expenses, habits, and workouts in Google Sheets")
+        if maps_tool:
+            parts.append("find nearby places and get travel times via Google Maps")
         parts.append("search the web")
         parts.append("lock your screen")
         parts.append("answer general questions")
@@ -1673,8 +1904,12 @@ def route_command(transcript: str) -> str | None:
         if any(w in text.lower() for w in cal_keywords):
             continue
         if intent == "open":
-            open_app(target)
-            return f"Opening {target}."
+            clean_target = re.sub(r"\s+(?:on|in)\s+(?:(?:my|the|a)\s+)?(?:laptop|mac|computer|browser|phone)\b", "", target, flags=re.I).strip()
+            if re.search(r"\byoutube\b", clean_target, re.I):
+                webbrowser.open("https://www.youtube.com")
+                return "Opening YouTube."
+            open_app(clean_target)
+            return f"Opening {clean_target}."
         if intent == "run":
             # "run X on youtube" → open in Mac browser
             if youtube_tool and "youtube" in text.lower():
@@ -1875,7 +2110,42 @@ def handle_command(command: str, whisper: WhisperModel, pa: pyaudio.PyAudio, pcm
 
     log("HEARD", command)
 
-    global _last_response
+    global _last_response, _pending_confirmation
+
+    if _pending_confirmation is not None:
+        pc = _pending_confirmation
+        if time.time() > pc["expires"]:
+            _pending_confirmation = None
+        else:
+            ct = command.lower().strip().rstrip(".!?")
+            if re.search(r"\b(yes|yeah|yep|confirm|do it|go ahead)\b", ct):
+                _pending_confirmation = None
+                reply = None
+                if pc["kind"] == "calendar_wipe":
+                    try:
+                        reply = calendar_tool.delete_events(pc["offset"])
+                    except calendar_tool.CalendarError as e:
+                        reply = str(e)
+                elif pc["kind"] == "gmail_send":
+                    try:
+                        reply = gmail_tool.send_email(pc["to"], pc["subject"], pc["body"])
+                    except Exception as e:
+                        reply = f"Couldn't send: {e}"
+                if reply is not None:
+                    log("JARVIS", reply)
+                    _last_response = reply
+                    speak(reply)
+                    return
+            elif re.search(r"\b(no|nope|cancel|never\s*mind|stop)\b", ct):
+                _pending_confirmation = None
+                reply = "Okay, cancelled."
+                log("JARVIS", reply)
+                _last_response = reply
+                speak(reply)
+                return
+            else:
+                # Not a clear yes/no — drop the pending confirmation, handle as a new command
+                _pending_confirmation = None
 
     # Stage 1: regex fast-path — zero latency, no API call
     action = route_command(command)
@@ -1929,10 +2199,112 @@ def reminder_loop() -> None:
                     msg = f"Heads up — {title} starts in 5 minutes."
                     log("REMINDER", msg)
                     speak(msg)
+                    if telegram_tool:
+                        telegram_tool.notify(f"⏰ Reminder: {title} starts in 5 minutes.")
                     _announced_reminders.add(event_id)
         except Exception as exc:
             log("WARN", f"Reminder check failed: {exc}")
-        time.sleep(60)
+        time.sleep(300)
+
+
+def telegram_loop() -> None:
+    """Background thread: receive Telegram messages and route them as commands."""
+    if telegram_tool is None:
+        return
+    if not os.getenv("TELEGRAM_BOT_TOKEN"):
+        return
+
+    # Parse TELEGRAM_ALLOWED_CHAT_IDS from .env — comma-separated integers.
+    # If unset, ALL users can control Jarvis (unsafe; log a warning).
+    _raw_ids = os.getenv("TELEGRAM_ALLOWED_CHAT_IDS", "").strip()
+    allowed_ids: list[int] | None = None
+    if _raw_ids:
+        try:
+            allowed_ids = [int(x.strip()) for x in _raw_ids.split(",") if x.strip()]
+        except ValueError:
+            log("WARN", "TELEGRAM_ALLOWED_CHAT_IDS contains non-integer values — Telegram disabled")
+            return
+    else:
+        log("WARN", "TELEGRAM_ALLOWED_CHAT_IDS not set — anyone can send commands via Telegram. "
+            "Add TELEGRAM_ALLOWED_CHAT_IDS=<your_chat_id> to .env to restrict access.")
+
+    def handle(text: str, chat_id: int) -> None:
+        log("TELEGRAM", f"{chat_id}: {text}")
+
+        # Journal commands: /j <entry>, /j, /j search <keyword>
+        if journal_tool and text.startswith("/j"):
+            body = text[2:].strip()
+            if not body:
+                action = journal_tool.get_recent(5)
+            elif body.lower().startswith("search "):
+                action = journal_tool.search_entries(body[7:].strip())
+            else:
+                action = journal_tool.add_entry(body)
+            log("TELEGRAM-REPLY", action)
+            try:
+                telegram_tool.send_message(chat_id, action)
+            except Exception as e:
+                log("TELEGRAM-ERR", str(e))
+            return
+
+        action = route_command(text)
+        if action is None:
+            ctx = time_context(text)
+            # Inject recent journal context so the AI can reference it
+            if journal_tool:
+                journal_ctx = journal_tool.get_all_as_context(20)
+                if journal_ctx:
+                    ctx = f"{journal_ctx}\n\n{ctx}" if ctx else journal_ctx
+            if GROQ_API_KEY:
+                action = groq_route(text, extra_context=ctx)
+            if action is None:
+                action = ask_claude(text, extra_context=ctx)
+        if action:
+            remember("user", text)
+            remember("assistant", action)
+            log("TELEGRAM-REPLY", action)
+            try:
+                telegram_tool.send_message(chat_id, action)
+            except Exception as e:
+                log("TELEGRAM-ERR", str(e))
+
+    log("TELEGRAM", "Listening for commands via Telegram bot")
+    telegram_tool.listen(handle, allowed_chat_ids=allowed_ids)
+
+
+def chat_pubsub_loop() -> None:
+    """Background thread: receive Google Chat commands via Pub/Sub in real time."""
+    if chat_tool is None:
+        return
+
+    def handle(text: str, space_name: str) -> None:
+        log("CHAT-CMD", f"{space_name}: {text}")
+        action = route_command(text)
+        if action is None:
+            ctx = time_context(text)
+            if GROQ_API_KEY:
+                action = groq_route(text, extra_context=ctx)
+            if action is None:
+                action = ask_claude(text, extra_context=ctx)
+        if action:
+            remember("user", text)
+            remember("assistant", action)
+            log("CHAT-REPLY", action)
+            try:
+                chat_tool.send_to_space(space_name, action)
+            except Exception as e:
+                log("CHAT-ERR", f"Could not send reply: {e}")
+
+    log("CHAT", "Listening for commands via Pub/Sub")
+    project_id = os.getenv("GOOGLE_CLOUD_PROJECT", "")
+    subscription_id = os.getenv("GOOGLE_CHAT_PUBSUB_SUBSCRIPTION", "")
+    if not project_id or not subscription_id:
+        log("CHAT-ERR", "GOOGLE_CLOUD_PROJECT or GOOGLE_CHAT_PUBSUB_SUBSCRIPTION not set in .env — Pub/Sub disabled")
+        return
+    try:
+        chat_tool.listen_pubsub(handle, project_id, subscription_id)
+    except Exception as e:
+        log("CHAT-ERR", f"Pub/Sub listener failed: {e}")
 
 
 def main() -> None:
@@ -1974,6 +2346,29 @@ def main() -> None:
     log("BOOT", f"Ready. Say '{wake_name}' to wake me.")
 
     threading.Thread(target=reminder_loop, daemon=True).start()
+    threading.Thread(target=chat_pubsub_loop, daemon=True).start()
+    threading.Thread(target=telegram_loop, daemon=True).start()
+
+    if google_assistant_tool:
+        def _ga_webhook_handler(command: str) -> str:
+            log("GA-WEBHOOK", command)
+            action = route_command(command)
+            if action is not None:
+                speak(action)
+                return action
+            if GROQ_API_KEY:
+                result = groq_route(command)
+                if result is not None:
+                    speak(result)
+                    return result
+            reply = ask_claude(command)
+            speak(reply)
+            return reply
+        try:
+            google_assistant_tool.start(_ga_webhook_handler)
+            log("BOOT", f"Google Assistant webhook bridge active on :{google_assistant_tool.GA_WEBHOOK_PORT}")
+        except google_assistant_tool.WebhookError as e:
+            log("BOOT", f"GA webhook skipped: {e}")
 
     try:
         while True:

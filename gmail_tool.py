@@ -197,6 +197,11 @@ def format_unread_brief(emails: list[dict]) -> str:
 def create_draft(to: str, subject: str, body: str,
                  reply_to_message_id: str = "", references: str = "") -> str:
     """Create a draft in Gmail. Returns a spoken confirmation."""
+    if "@" not in to:
+        raise GmailError(
+            f"'{to}' doesn't look like a valid email address. "
+            "Please say the full address, like 'john at example dot com'."
+        )
     service = _get_service()
     raw = _build_mime(to, subject, body, reply_to_message_id, references)
     thread_id = None
@@ -219,6 +224,11 @@ def create_draft(to: str, subject: str, body: str,
 
 def send_email(to: str, subject: str, body: str) -> str:
     """Send an email immediately. Returns a spoken confirmation."""
+    if "@" not in to:
+        raise GmailError(
+            f"'{to}' doesn't look like a valid email address. "
+            "Please say the full address, like 'john at example dot com'."
+        )
     service = _get_service()
     raw = _build_mime(to, subject, body)
     service.users().messages().send(

@@ -17,6 +17,9 @@ SCOPES = [
     "https://www.googleapis.com/auth/drive.file",
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/gmail.modify",
+    "https://www.googleapis.com/auth/chat.messages",
+    "https://www.googleapis.com/auth/chat.spaces.readonly",
+    "https://www.googleapis.com/auth/pubsub",
 ]
 CREDS_FILE = os.path.join(_DIR, "credentials.json")
 TOKEN_FILE = os.path.join(_DIR, "token.json")
