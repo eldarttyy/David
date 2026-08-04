@@ -5,7 +5,9 @@ pywhispercpp==1.3.0
 python-dotenv>=1.2.2
 requests>=2.33.0
 google-genai>=2.10.0
-pyps4-2ndscreen>=2.0.0
+pyps4-2ndscreen>=1.3.1
+pywebostv>=0.8.9
+wakeonlan>=4.0.0
 async_timeout>=4.0.0
 groq>=0.13.0
 google-api-python-client>=2.0.0
@@ -15,3 +17,6 @@ python-dateutil>=2.9.0
 tzlocal>=4.0
 resemblyzer>=0.1.1
 beautifulsoup4>=4.12.0
+spotipy>=2.24.0
+psutil>=5.9.0
+chromadb>=0.5

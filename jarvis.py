@@ -26,13 +26,22 @@ import subprocess
 import threading
 import webbrowser
 import audioop
+import shutil
+import platform
 import urllib.parse
 from datetime import datetime
+
+# Host platform — used to pick native helpers (TTS, app launch, browser control)
+# so the same brain runs on macOS (its origin) and Linux (this deployment).
+IS_MAC = platform.system() == "Darwin"
+IS_LINUX = platform.system() == "Linux"
 
 from dotenv import load_dotenv
 
 import pyaudio
 from pywhispercpp.model import Model as WhisperModel
+
+import conversation_memory
 
 try:
     import lg_tv  # LG webOS TV controller (WebOS + Wake-on-LAN)
@@ -100,6 +109,16 @@ except Exception:
     maps_tool = None
 
 try:
+    import wolfram_tool  # Wolfram|Alpha — math, conversions, science, facts
+except Exception:
+    wolfram_tool = None
+
+try:
+    import currency_tool  # currency conversion via UniRateAPI
+except Exception:
+    currency_tool = None
+
+try:
     import google_assistant_tool  # IFTTT-webhook bridge for Google Assistant routines
 except Exception:
     google_assistant_tool = None
@@ -108,6 +127,31 @@ try:
     import journal_tool  # daily journal via /j in Telegram
 except Exception:
     journal_tool = None
+
+try:
+    import movie_tool  # download public-domain films from the Internet Archive
+except Exception:
+    movie_tool = None
+
+try:
+    import system_control  # Fedora system control: power, audio, brightness, net, services
+except Exception:
+    system_control = None
+
+try:
+    import shell_tool  # full-trust shell escape hatch (guarded against catastrophic cmds)
+except Exception:
+    shell_tool = None
+
+try:
+    import home_assistant_tool  # smart-home control via Home Assistant REST API
+except Exception:
+    home_assistant_tool = None
+
+try:
+    import display_tool  # the wall display (iPad running david-display)
+except Exception:
+    display_tool = None
 
 try:
     from resemblyzer import VoiceEncoder, preprocess_wav
@@ -142,16 +186,24 @@ ELEVENLABS_VOICE_ID = os.getenv("ELEVENLABS_VOICE_ID", "JBFqnCBsd6RMkjVDRZzb")
 OFFLINE_MODE = os.getenv("OFFLINE_MODE", "false").strip().lower() in ("1", "true", "yes")
 
 # Brain and voice can be chosen independently. OFFLINE_MODE just sets the defaults:
-#   BRAIN: "claude" (Anthropic) | "gemini" (Google) | "ollama" (local, free)
+#   BRAIN: "claude" (Anthropic API) | "claude_cli" (local `claude` CLI, uses your
+#          Claude Code Pro/Max subscription — no API key) | "gemini" (Google)
+#          | "groq" | "ollama" (local, free)
 #   VOICE: "elevenlabs" (cloud, deep British) | "macos" (built-in `say`, free)
 BRAIN = os.getenv("BRAIN", "ollama" if OFFLINE_MODE else "groq").strip().lower()
 VOICE = os.getenv("VOICE", "macos" if OFFLINE_MODE else "elevenlabs").strip().lower()
 
 # Models
-CLAUDE_MODEL = "claude-sonnet-4-6"
+CLAUDE_MODEL = "claude-opus-4-8"
+# BRAIN=claude_cli shells out to the local `claude` CLI in headless print mode,
+# which authenticates with your Claude Code subscription login instead of an API key.
+CLAUDE_CLI_BIN = os.getenv("CLAUDE_CLI_BIN", "claude")
+CLAUDE_CLI_TIMEOUT = int(os.getenv("CLAUDE_CLI_TIMEOUT", "120"))
 WHISPER_MODEL = os.getenv("WHISPER_MODEL", "base.en")  # base.en is fast + accurate on M3
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3")
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434/api/chat")
+OLLAMA_KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "30m")  # keep the model resident between requests
+OLLAMA_TIMEOUT = int(os.getenv("OLLAMA_TIMEOUT", "600"))   # CPU generation is slow; allow cold load + long replies
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
@@ -312,12 +364,27 @@ def _get_gemini():
     return _gemini_client
 
 
+def _last_user_message() -> str | None:
+    """Most recent user turn before the message just appended (used to pair replies for indexing)."""
+    for msg in reversed(conversation[:-1]):
+        if msg.get("role") == "user":
+            return msg.get("content")
+    return None
+
+
 def remember(role: str, content: str) -> None:
     conversation.append({"role": role, "content": content})
     max_messages = MEMORY_TURNS * 2
     if len(conversation) > max_messages:
         del conversation[: len(conversation) - max_messages]
     save_conversation()
+    # Long-term vector memory: when an assistant reply lands, index it paired with
+    # the user turn that prompted it. Centralised here so EVERY entrypoint (voice
+    # loop, Telegram, groq_route, ask_claude) is covered by one hook.
+    if role == "assistant":
+        prompt = _last_user_message()
+        if prompt:
+            index_turn_async(prompt, content)
 
 
 def load_conversation() -> None:
@@ -331,8 +398,23 @@ def load_conversation() -> None:
         max_messages = MEMORY_TURNS * 2
         conversation = msgs[-max_messages:]
         log("MEMORY", f"Loaded {len(conversation)} messages from previous session")
+        # One-time seed of long-term vector memory from whatever history exists on
+        # disk, so recall works from day one. No-op once the store is populated.
+        _backfill_vector_memory(msgs)
     except Exception as exc:
         log("WARN", f"Could not load conversation history: {exc}")
+
+
+def _backfill_vector_memory(msgs: list[dict]) -> None:
+    """If the vector store is empty, seed it from saved history — in a thread, off the boot path."""
+    def _run() -> None:
+        try:
+            if conversation_memory.stats().get("count", 0) == 0 and msgs:
+                conversation_memory.backfill(msgs)
+        except Exception as exc:
+            log("WARN", f"Vector memory backfill failed: {exc}")
+
+    threading.Thread(target=_run, daemon=True).start()
 
 
 def save_conversation() -> None:
@@ -514,18 +596,47 @@ def extract_facts_async(user_text: str, assistant_reply: str) -> None:
     threading.Thread(target=_run, daemon=True).start()
 
 
+def index_turn_async(user_text: str, assistant_reply: str) -> None:
+    """Store the exchange in long-term vector memory off the response path (adds zero latency)."""
+    def _run() -> None:
+        try:
+            conversation_memory.index_turn(user_text, assistant_reply)
+        except Exception as exc:
+            log("WARN", f"Vector memory index failed: {exc}")
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def _recall_context(user_text: str) -> str | None:
+    """Pull the most relevant past turns from vector memory, if any clear the similarity bar."""
+    try:
+        return conversation_memory.recall(user_text)
+    except Exception as exc:
+        log("WARN", f"Vector memory recall failed: {exc}")
+        return None
+
+
 def ask_claude(user_text: str, extra_context: str | None = None) -> str:
     """Send the conversation to Claude (or Ollama in offline mode) and return the reply."""
     remember("user", user_text)
+    # Long-term recall: surface semantically relevant past turns beyond the short
+    # rolling window, and fold them into the context handed to the brain.
+    recalled = _recall_context(user_text)
+    if recalled:
+        block = ("Relevant excerpts from earlier conversations (may predate the "
+                 f"recent history above; use only if pertinent):\n{recalled}")
+        extra_context = f"{block}\n\n{extra_context}" if extra_context else block
     if BRAIN == "ollama":
         reply = _ask_ollama(extra_context)
     elif BRAIN == "gemini":
         reply = _ask_gemini(extra_context)
     elif BRAIN == "groq":
         reply = _ask_groq(extra_context)
+    elif BRAIN == "claude_cli":
+        reply = _ask_claude_cli(extra_context)
     else:
         reply = _ask_anthropic(extra_context)
-    remember("assistant", reply)
+    remember("assistant", reply)  # also indexes the turn into vector memory
     extract_facts_async(user_text, reply)
     return reply
 
@@ -592,6 +703,22 @@ GROQ_TOOLS = [
         "parameters": {"type": "object", "properties": {
             "query": {"type": "string", "description": "Search query."},
         }, "required": ["query"]},
+    }},
+    {"type": "function", "function": {
+        "name": "wolfram_compute",
+        "description": "Answer math, unit/date/science, and factual computation questions (e.g. 'square root of 12345', 'distance from Earth to Mars', 'how many ounces in 2 liters'). Use for anything needing precise calculation or a hard fact.",
+        "parameters": {"type": "object", "properties": {
+            "question": {"type": "string", "description": "The question or expression to compute, in plain English."},
+        }, "required": ["question"]},
+    }},
+    {"type": "function", "function": {
+        "name": "currency_convert",
+        "description": "Convert an amount of money between currencies using live exchange rates (e.g. '100 euros in dollars').",
+        "parameters": {"type": "object", "properties": {
+            "amount": {"type": "number", "description": "Amount to convert."},
+            "from_currency": {"type": "string", "description": "3-letter source currency code, e.g. USD, EUR, GBP."},
+            "to_currency": {"type": "string", "description": "3-letter target currency code, e.g. USD, EUR, GBP."},
+        }, "required": ["amount", "from_currency", "to_currency"]},
     }},
     {"type": "function", "function": {
         "name": "play_youtube",
@@ -722,6 +849,81 @@ GROQ_TOOLS = [
             "command": {"type": "string", "description": "Full original user command for Maps."},
         }, "required": ["command"]},
     }},
+    {"type": "function", "function": {
+        "name": "system_control",
+        "description": (
+            "Control and inspect THIS Fedora machine. Use for any request about the "
+            "computer's own state or settings — battery, CPU, memory, disk, temperature, "
+            "network/Wi-Fi/IP, uptime, running processes, available updates; and to change "
+            "system volume, screen brightness, Wi-Fi/Bluetooth radios, take a screenshot, "
+            "show a desktop notification, read/set the clipboard, check a systemd service, "
+            "or suspend/reboot/shut down. "
+            "action must be one of: status, battery, cpu, memory, disk, temps, network, "
+            "uptime, processes, updates, volume, volume_up, volume_down, mute, unmute, "
+            "brightness, wifi_on, wifi_off, bluetooth_on, bluetooth_off, screenshot, notify, "
+            "clipboard_get, clipboard_set, suspend, reboot, shutdown, service."
+        ),
+        "parameters": {"type": "object", "properties": {
+            "action": {"type": "string", "description": "The system action to perform (see list in the description)."},
+            "value": {"type": "string", "description": "Argument for the action: a percent for volume/brightness, text for notify/clipboard_set, a service name for service. Empty otherwise."},
+        }, "required": ["action"]},
+    }},
+    {"type": "function", "function": {
+        "name": "run_shell",
+        "description": (
+            "Run an arbitrary shell command on THIS Fedora machine and return its output. "
+            "Use this as a general escape hatch when no other tool fits — e.g. counting or "
+            "finding files, inspecting or restarting systemd services, checking public IP, "
+            "running dnf/rpm/git/systemctl, or any Linux task the user describes. "
+            "Prefer the specific tools (system_control, home_control, etc.) when one clearly "
+            "applies; use this for everything else. Compose a correct, non-interactive command."
+        ),
+        "parameters": {"type": "object", "properties": {
+            "command": {"type": "string", "description": "The exact shell command to execute (bash)."},
+        }, "required": ["command"]},
+    }},
+    {"type": "function", "function": {
+        "name": "home_control",
+        "description": (
+            "Control smart-home devices via Home Assistant: lights, switches, plugs, fans, "
+            "thermostats, locks, blinds/covers, media players, scenes. Use for: 'turn on the "
+            "living room lamp', 'turn off the kitchen lights', 'dim the bedroom light to 30%', "
+            "'set the thermostat to 21', 'lock the front door', 'is the garage door open', "
+            "'what's the living room temperature', 'list my smart-home devices'."
+        ),
+        "parameters": {"type": "object", "properties": {
+            "command": {"type": "string", "description": "Full original user command for the smart home."},
+        }, "required": ["command"]},
+    }},
+    {"type": "function", "function": {
+        "name": "display_control",
+        "description": (
+            "Control the WALL DISPLAY — the iPad on the wall showing an ambient "
+            "animation. Use for: 'make the wall slower/calmer/busier/dimmer/brighter', "
+            "'turn the display purple', 'switch the wall to rain', 'put a note on the "
+            "wall', 'what's the wall showing', 'reset the display'. "
+            "ALSO use it to pull things up onto the wall: 'show my journal on the "
+            "wall', 'pull up today's agenda', 'put my tasks on the wall', 'show my "
+            "notes about the lease', 'put that photo up'. "
+            "NOT for this laptop's own screen brightness (that's system_control) and "
+            "NOT for smart-home lights (that's home_control) — this is only the "
+            "wall-mounted iPad. "
+            "action must be one of: status, show, clear, preset, color, reset, "
+            "slower, faster, calmer, busier, dimmer, brighter, sparser, denser, "
+            "warmer, cooler, hue, speed, density, trail, brightness, "
+            "journal, notes, agenda, tasks, image. "
+            "Prefer the relative words (slower, calmer, dimmer) for any request "
+            "phrased as a change — they are resolved against the wall's current "
+            "state, so you never need to know or guess the current numbers. "
+            "The content actions fetch the data themselves: to put the journal up "
+            "use action='journal' with no value — never action='show' with text "
+            "you wrote yourself, which would put invented content on the wall."
+        ),
+        "parameters": {"type": "object", "properties": {
+            "action": {"type": "string", "description": "The display action (see list in the description)."},
+            "value": {"type": "string", "description": "Argument for the action: the message for show, a pattern name (flow, drift, rain, pulse) for preset, a colour name for color, a number for the numeric actions, a search query for notes, a file path for image. Empty for the relative words and for journal/agenda/tasks."},
+        }, "required": ["action"]},
+    }},
 ]
 
 
@@ -745,11 +947,34 @@ def _execute_tool(name: str, args: dict, transcript: str) -> str:
         return spotify_transfer((args or {}).get("to_target", ""))
     if name == "open_app":
         app = args.get("app_name", "").strip()
-        open_app(app)
-        return f"Opening {app}."
+        if open_app(app):
+            return f"Opening {app}."
+        return f"I couldn't find an app called '{app}' to open on this machine."
     if name == "web_search":
         query = args.get("query", "").strip()
         return web_answer(query)
+    if name == "wolfram_compute":
+        if wolfram_tool is None:
+            return "The Wolfram tool isn't available."
+        try:
+            return wolfram_tool.query(args.get("question", transcript))
+        except wolfram_tool.WolframError as e:
+            return str(e)
+        except Exception as e:
+            return f"Wolfram error: {e}"
+    if name == "currency_convert":
+        if currency_tool is None:
+            return "The currency tool isn't available."
+        try:
+            return currency_tool.convert(
+                args.get("amount"),
+                args.get("from_currency", ""),
+                args.get("to_currency", ""),
+            )
+        except currency_tool.CurrencyError as e:
+            return str(e)
+        except Exception as e:
+            return f"Currency error: {e}"
     if name == "data_query":
         question = args.get("question", transcript).strip()
         return data_answer(question)
@@ -830,6 +1055,43 @@ def _execute_tool(name: str, args: dict, transcript: str) -> str:
             return str(e)
         except Exception as e:
             return f"Maps error: {e}"
+    if name == "system_control":
+        if system_control is None:
+            return "System control isn't available on this host."
+        return system_control.handle_system_intent(
+            args.get("action", ""), args.get("value", ""),
+        )
+    if name == "run_shell":
+        if shell_tool is None:
+            return "The shell tool isn't available."
+        command = args.get("command", "").strip()
+        if not command:
+            return "No command to run."
+        log("ACTION", f"shell: {command}")
+        try:
+            return shell_tool.run_shell(command)
+        except shell_tool.ShellError as e:
+            return str(e)
+        except Exception as e:
+            return f"Shell error: {e}"
+    if name == "home_control":
+        if home_assistant_tool is None:
+            return "Home Assistant isn't available. Add HA_URL and HA_TOKEN to .env."
+        try:
+            return home_assistant_tool.handle_home_intent(args.get("command", transcript))
+        except home_assistant_tool.HomeError as e:
+            return str(e)
+        except Exception as e:
+            return f"Home Assistant error: {e}"
+    if name == "display_control":
+        if display_tool is None:
+            return "The wall display tool isn't available on this host."
+        action = args.get("action", "").strip()
+        value = args.get("value", "").strip()
+        log("ACTION", f"display: {action} {value}".strip())
+        # display_control catches its own failures and returns a spoken
+        # sentence, so there is deliberately no try/except here.
+        return display_tool.display_control(action, value)
     return "Unknown tool."
 
 
@@ -847,15 +1109,80 @@ def _ask_groq(extra_context: str | None) -> str:
     return response.choices[0].message.content.strip() or "I'm not sure how to respond to that."
 
 
+# Max number of chained tool-calling rounds for one user request. Guards against
+# runaway loops while leaving room for genuine multi-step tasks
+# (e.g. search → create calendar event → set reminder).
+MAX_TOOL_STEPS = 6
+
+
+def _parse_tool_args(tc) -> dict:
+    """Parse a tool call's JSON arguments, tolerating malformed output."""
+    try:
+        return json.loads(tc.function.arguments) if tc.function.arguments else {}
+    except json.JSONDecodeError:
+        # Salvage "key": "value" pairs from broken JSON rather than dropping the call.
+        raw = tc.function.arguments or ""
+        args = {}
+        for m in re.finditer(r'"(\w+)"\s*:\s*"([^"]*?)"', raw):
+            args[m.group(1)] = m.group(2)
+        return args
+
+
+def _groq_tool_completion(client, messages):
+    """One router completion (tools enabled) with a single retry on a malformed
+    tool call. Returns the response message, or None if the call failed."""
+    for attempt in range(2):
+        try:
+            response = client.chat.completions.create(
+                model=GROQ_ROUTER_MODEL,
+                messages=messages,
+                tools=GROQ_TOOLS,
+                tool_choice="auto",
+                max_tokens=400,
+            )
+            return response.choices[0].message
+        except Exception as exc:
+            err = str(exc)
+            if "tool_use_failed" in err and attempt == 0:
+                log("WARN", "Tool call malformed, retrying ...")
+                continue
+            log("WARN", f"Groq router failed ({err[:80]}), falling back")
+            return None
+    return None
+
+
+def _finalize_route(executed: list[tuple[str, str]]) -> str | None:
+    """Stitch tool results into one reply when the model gives no closing text.
+    Returns None if nothing meaningful ran (so the caller falls through)."""
+    results = [r for _, r in executed if r]
+    if not results:
+        return None
+    if len(results) == 1:
+        return results[0]
+    return " ".join(results)
+
+
 def groq_route(transcript: str, extra_context: str | None = None) -> str | None:
-    """Use Groq function calling to route ambiguous commands.
-    Returns spoken reply if a tool was called, else None."""
+    """Groq function-calling router with multi-step (agentic) tool chaining.
+
+    Runs a tool-use loop: the model may call a tool, see its result, then call
+    another tool or answer — up to MAX_TOOL_STEPS times. This lets one request
+    span several dependent actions (e.g. "find the showtime, add it to my
+    calendar, and remind me"). Returns the spoken reply if any tool ran or the
+    model answered directly, else None so the caller falls through to the full
+    conversational brain. Contract is unchanged from the old single-call version."""
     if not GROQ_API_KEY:
         return None
     client = _get_groq()
     system = (
         "You are a smart home and personal assistant router. "
         "Call a tool when the user wants an action OR asks a factual question. "
+        "You can use SEVERAL tools to satisfy one request — either many at once for "
+        "independent actions, or one after another, using each tool's result to decide "
+        "the next step for dependent tasks. Keep going until the whole request is done. "
+        "When everything is finished: if it was a single simple action, reply with an "
+        "empty message so the tool's own confirmation is used; if several tools ran or the "
+        "user asked a question, reply with one short, natural sentence — no preamble. "
         "Use web_search for: facts about real people, places, events, companies, products, news, "
         "science, history, definitions, or any question where a current/accurate answer matters. "
         "Do NOT use web_search for: simple math, the current time/date, casual chitchat, or commands."
@@ -867,56 +1194,77 @@ def groq_route(transcript: str, extra_context: str | None = None) -> str | None:
         )
     if extra_context:
         system += f" Current context: {extra_context}"
+    recalled = _recall_context(transcript)
+    if recalled:
+        system += ("\n\nRelevant excerpts from earlier conversations (may predate the recent "
+                   f"history; use only if pertinent to the current request):\n{recalled}")
     messages = [{"role": "system", "content": system}] + conversation + [{"role": "user", "content": transcript}]
 
-    for attempt in range(2):  # retry once on malformed tool call
-        try:
-            response = client.chat.completions.create(
-                model=GROQ_ROUTER_MODEL,
-                messages=messages,
-                tools=GROQ_TOOLS,
-                tool_choice="auto",
-                max_tokens=100,
-            )
-            msg = response.choices[0].message
-            if msg.tool_calls:
-                tc = msg.tool_calls[0]
-                try:
-                    args = json.loads(tc.function.arguments) if tc.function.arguments else {}
-                except json.JSONDecodeError:
-                    # try to extract key-value pairs from malformed JSON
-                    raw = tc.function.arguments or ""
-                    args = {}
-                    for m in re.finditer(r'"(\w+)"\s*:\s*"([^"]*?)"', raw):
-                        args[m.group(1)] = m.group(2)
+    executed: list[tuple[str, str]] = []  # (tool_name, result) for everything run this turn
+
+    for _step in range(MAX_TOOL_STEPS):
+        msg = _groq_tool_completion(client, messages)
+        if msg is None:
+            # Router errored — hand back whatever tools already produced, else fall through.
+            return _finalize_route(executed)
+
+        if msg.tool_calls:
+            # Record the assistant turn verbatim so the follow-up call has valid history.
+            messages.append({
+                "role": "assistant",
+                "content": msg.content or "",
+                "tool_calls": [
+                    {"id": tc.id, "type": "function",
+                     "function": {"name": tc.function.name, "arguments": tc.function.arguments or "{}"}}
+                    for tc in msg.tool_calls
+                ],
+            })
+            for tc in msg.tool_calls:
+                args = _parse_tool_args(tc)
                 log("TOOL", f"{tc.function.name}({args})")
-                return _execute_tool(tc.function.name, args, transcript)
-            text = (msg.content or "").strip()
-            # Some llama variants output the tool call as raw text instead of tool_calls.
-            # Detect and execute it rather than forwarding the raw JSON to the user.
-            fn_match = re.search(r"<function\((\w+)\)(.*?)</function>", text, re.DOTALL)
-            if fn_match:
-                fn_name = fn_match.group(1)
-                try:
-                    fn_args = json.loads(fn_match.group(2).strip())
-                except (json.JSONDecodeError, ValueError):
-                    fn_args = {}
-                log("TOOL", f"[text-fn] {fn_name}({fn_args})")
-                return _execute_tool(fn_name, fn_args, transcript)
-            if text and re.search(r"<function", text):
-                log("WARN", f"Groq raw text-fn not parsed: {text[:120]!r}")
-            # When web context is loaded, push Q&A to Stage 3 so it has the full page content.
+                result = _execute_tool(tc.function.name, args, transcript)
+                result = result if isinstance(result, str) else str(result)
+                executed.append((tc.function.name, result))
+                messages.append({
+                    "role": "tool", "tool_call_id": tc.id,
+                    "name": tc.function.name, "content": result,
+                })
+            continue  # loop: let the model read the results and decide the next step
+
+        # No tool_calls this round — the model produced text (or a text-encoded call).
+        text = (msg.content or "").strip()
+
+        # Some llama variants emit the call as raw <function(name)>...</function> text.
+        fn_match = re.search(r"<function\((\w+)\)(.*?)</function>", text, re.DOTALL)
+        if fn_match:
+            fn_name = fn_match.group(1)
+            try:
+                fn_args = json.loads(fn_match.group(2).strip())
+            except (json.JSONDecodeError, ValueError):
+                fn_args = {}
+            log("TOOL", f"[text-fn] {fn_name}({fn_args})")
+            result = _execute_tool(fn_name, fn_args, transcript)
+            result = result if isinstance(result, str) else str(result)
+            executed.append((fn_name, result))
+            # These variants don't follow the tool protocol; feed the result back as plain text.
+            messages.append({"role": "assistant", "content": text})
+            messages.append({"role": "user", "content": f"[result of {fn_name}]: {result}"})
+            continue
+        if text and re.search(r"<function", text):
+            log("WARN", f"Groq raw text-fn not parsed: {text[:120]!r}")
+
+        # Final answer from the model.
+        if not executed:
+            # Pure conversational/factual. Preserve the web-context hand-off: let Stage 3
+            # answer with the full page content loaded.
             if text and _current_web_context:
                 return None
             return text if text else None
-        except Exception as exc:
-            err = str(exc)
-            if "tool_use_failed" in err and attempt == 0:
-                log("WARN", "Tool call malformed, retrying ...")
-                continue
-            log("WARN", f"Groq router failed ({err[:80]}), falling back")
-            return None
-    return None
+        # Tools ran: prefer the model's closing summary, else stitch results together.
+        return text if text else _finalize_route(executed)
+
+    # Hit the step cap. Return whatever the tools produced rather than looping forever.
+    return _finalize_route(executed) or "That needed more steps than I could take at once."
 
 
 def _ask_anthropic(extra_context: str | None) -> str:
@@ -931,6 +1279,53 @@ def _ask_anthropic(extra_context: str | None) -> str:
     )
     parts = [block.text for block in response.content if block.type == "text"]
     return " ".join(p.strip() for p in parts).strip() or "I'm not sure how to respond to that."
+
+
+def _ask_claude_cli(extra_context: str | None) -> str:
+    """Reply via the local `claude` CLI in headless print mode.
+
+    This rides your Claude Code Pro/Max subscription (the CLI's OAuth login)
+    instead of a metered API key, so there's no per-token cost. The CLI is
+    stateless per call, so we hand it David's system prompt plus a plain-text
+    transcript of the running conversation and ask for just the next reply.
+
+    Trade-off vs. the API brains: each turn spawns a subprocess, so latency is
+    higher — fine for a chat turn, not instant.
+    """
+    system = _build_system_prompt(extra_context)
+    system += (
+        "\n\nYou are continuing the spoken conversation transcribed below. "
+        "Reply with ONLY your next spoken response — no role labels, no preamble, "
+        "and do not use any tools or read/edit files."
+    )
+    # Render the running conversation as a simple transcript for the stateless CLI.
+    transcript = "\n".join(
+        f"{'User' if m['role'] == 'user' else 'David'}: {m['content']}"
+        for m in conversation
+    )
+    cmd = [
+        CLAUDE_CLI_BIN,
+        "-p",                                  # print mode: non-interactive, prints the reply
+        "--append-system-prompt", system,
+    ]
+    try:
+        result = subprocess.run(
+            cmd,
+            input=transcript,
+            capture_output=True,
+            text=True,
+            timeout=CLAUDE_CLI_TIMEOUT,
+        )
+    except FileNotFoundError:
+        log("ERROR", f"`{CLAUDE_CLI_BIN}` not found on PATH. Install Claude Code and "
+                     "run `claude` once to log in with your subscription.")
+        return "My Claude command-line brain isn't installed."
+    except subprocess.TimeoutExpired:
+        return "That one took too long for me to answer."
+    if result.returncode != 0:
+        log("WARN", f"claude CLI exited {result.returncode}: {result.stderr.strip()[:200]}")
+        return "I hit an error reaching Claude."
+    return result.stdout.strip() or "I'm not sure how to respond to that."
 
 
 def _ask_gemini(extra_context: str | None) -> str:
@@ -954,13 +1349,28 @@ def _ask_ollama(extra_context: str | None) -> str:
     import requests
     system = _build_system_prompt(extra_context)
     messages = [{"role": "system", "content": system}] + conversation
-    resp = requests.post(
-        OLLAMA_URL,
-        json={"model": OLLAMA_MODEL, "messages": messages, "stream": False},
-        timeout=120,
-    )
+    payload = {
+        "model": OLLAMA_MODEL,
+        "messages": messages,
+        "stream": False,
+        "keep_alive": OLLAMA_KEEP_ALIVE,
+    }
+    # Reasoning models (qwen3, etc.) always generate a chain-of-thought. Passing
+    # think=True tells Ollama to route that reasoning into a SEPARATE "thinking"
+    # field, leaving message.content as the clean final answer. (Counter-intuitively,
+    # think=False makes this model dump its raw reasoning straight into content.)
+    if "qwen3" in OLLAMA_MODEL.lower():
+        payload["think"] = True
+    resp = requests.post(OLLAMA_URL, json=payload, timeout=OLLAMA_TIMEOUT)
     resp.raise_for_status()
-    return resp.json()["message"]["content"].strip()
+    reply = resp.json()["message"]["content"]
+    # Safety net: if any reasoning ever leaks into content as <think>…</think>
+    # (e.g. a model without native thinking support), keep only what follows the
+    # last </think> and clear any fully-paired blocks.
+    if "</think>" in reply:
+        reply = reply.split("</think>")[-1]
+    reply = re.sub(r"<think>.*?</think>", "", reply, flags=re.DOTALL)
+    return reply.strip()
 
 
 # ----------------------------------------------------------------------------
@@ -971,14 +1381,14 @@ def speak(text: str) -> None:
     if not text:
         return
     with _speak_lock:
-        if VOICE == "macos":
-            _speak_macos(text)
+        if VOICE == "macos" or VOICE == "local":
+            _speak_local(text)
         else:
             try:
                 _speak_elevenlabs(text)
             except Exception as exc:  # network/auth/etc — fall back so the user still hears something
-                log("WARN", f"ElevenLabs failed ({exc}); falling back to macOS voice")
-                _speak_macos(text)
+                log("WARN", f"ElevenLabs failed ({exc}); falling back to the local voice")
+                _speak_local(text)
 
 
 def _speak_elevenlabs(text: str) -> None:
@@ -1015,28 +1425,77 @@ def _speak_elevenlabs(text: str) -> None:
             pass
 
 
-def _speak_macos(text: str) -> None:
-    subprocess.run(["say", "-v", "Daniel", text], check=False)  # Daniel = British male
+def _speak_local(text: str) -> None:
+    """Speak using the OS's built-in TTS. macOS: `say`. Linux: `spd-say`
+    (speech-dispatcher) or `espeak-ng`, whichever is installed."""
+    if IS_MAC:
+        subprocess.run(["say", "-v", "Daniel", text], check=False)  # Daniel = British male
+        return
+    if shutil.which("spd-say"):
+        # -w waits for the utterance to finish, matching `say`/`afplay` blocking.
+        subprocess.run(["spd-say", "-w", text], check=False)
+    elif shutil.which("espeak-ng"):
+        subprocess.run(["espeak-ng", text], check=False)
+    else:
+        log("WARN", "No local TTS engine found (install speech-dispatcher or espeak-ng)")
+
+
+# Back-compat alias — older call sites referenced _speak_macos.
+_speak_macos = _speak_local
 
 
 # ----------------------------------------------------------------------------
-# Mac actions / intent parser
+# Native actions / intent parser
 # ----------------------------------------------------------------------------
 
 def _run_applescript(script: str) -> None:
-    subprocess.run(["osascript", "-e", script], check=False)
+    """macOS-only AppleScript runner. No-op on other platforms."""
+    if IS_MAC:
+        subprocess.run(["osascript", "-e", script], check=False)
 
 
-def open_app(app_name: str) -> None:
-    log("ACTION", f"Opening {app_name}")
-    subprocess.run(["open", "-a", app_name.strip()], check=False)
+def open_app(app_name: str) -> bool:
+    """Launch a desktop app by name. Returns True if a launcher was invoked.
+
+    macOS uses `open -a`. Linux tries the name as an executable, then a
+    freedesktop `.desktop` entry via gtk-launch."""
+    name = app_name.strip()
+    log("ACTION", f"Opening {name}")
+    if IS_MAC:
+        subprocess.run(["open", "-a", name], check=False)
+        return True
+    # Linux: an app on PATH under its own name (e.g. "firefox", "spotify").
+    exe = shutil.which(name) or shutil.which(name.lower().replace(" ", "-"))
+    if exe:
+        subprocess.Popen([exe], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+    # Fall back to a desktop entry: `gtk-launch firefox` (needs the .desktop id).
+    if shutil.which("gtk-launch"):
+        r = subprocess.run(["gtk-launch", name.lower().replace(" ", "-")],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if r.returncode == 0:
+            return True
+    log("WARN", f"Couldn't find a way to launch '{name}' on this host")
+    return False
 
 
 def lock_screen() -> None:
     log("ACTION", "Locking screen")
+
     def _do_lock():
         time.sleep(1.5)
-        subprocess.run(["pmset", "displaysleepnow"], check=False)
+        if IS_MAC:
+            subprocess.run(["pmset", "displaysleepnow"], check=False)
+            return
+        # Linux: prefer systemd-logind, then common screensaver lockers.
+        for cmd in (["loginctl", "lock-session"],
+                    ["xdg-screensaver", "lock"],
+                    ["gnome-screensaver-command", "--lock"]):
+            if shutil.which(cmd[0]):
+                subprocess.run(cmd, check=False)
+                return
+        log("WARN", "No screen locker found on this host")
+
     threading.Thread(target=_do_lock, daemon=True).start()
 
 
@@ -1166,16 +1625,29 @@ def play_spotify(query: str, target: str = "laptop") -> None:
                 return
         sp.start_playback(device_id=dev["id"])
     except Exception as exc:
-        log("WARN", f"Spotipy failed ({exc}), falling back to AppleScript")
+        log("WARN", f"Spotipy failed ({exc}), falling back to the local Spotify app")
         _query = query  # capture for closure
-        def _applescript_play():
-            subprocess.run(["open", "-a", "Spotify"], check=False)
-            time.sleep(1.5)
+
+        def _local_app_play():
+            if IS_MAC:
+                subprocess.run(["open", "-a", "Spotify"], check=False)
+                time.sleep(1.5)
+                if _query:
+                    subprocess.run(["open", f"spotify:search:{urllib.parse.quote(_query)}"], check=False)
+                    time.sleep(2.0)
+                _run_applescript('tell application "Spotify" to play')
+                return
+            # Linux: the Spotify desktop app registers the spotify: URI handler.
+            opener = shutil.which("xdg-open")
+            if not opener:
+                log("WARN", "No xdg-open; can't launch the local Spotify app")
+                return
             if _query:
-                subprocess.run(["open", f"spotify:search:{urllib.parse.quote(_query)}"], check=False)
-                time.sleep(2.0)
-            _run_applescript('tell application "Spotify" to play')
-        threading.Thread(target=_applescript_play, daemon=True).start()
+                subprocess.run([opener, f"spotify:search:{urllib.parse.quote(_query)}"], check=False)
+            else:
+                subprocess.run([opener, "spotify:"], check=False)
+
+        threading.Thread(target=_local_app_play, daemon=True).start()
 
 
 def web_search(query: str) -> None:
@@ -1513,6 +1985,21 @@ def handle_tv_intent(transcript: str, force_tv: bool = False) -> str | None:
                 _reset_tv()
                 return TV_UNREACHABLE
 
+    # --- no webOS TV configured? TV power is a Home Assistant smart switch. ---
+    # When LG_TV_IP is unset there's no webOS TV to Wake-on-LAN / power off, so a
+    # smart switch (in Home Assistant) supplies the TV's mains power. Route the
+    # on/off command there before we try — and fail on — the LG path below.
+    if not os.getenv("LG_TV_IP") and home_assistant_tool is not None:
+        is_power = bool(
+            re.search(r"\b(turn on|power on|switch on|wake|turn off|power off|switch off|shut off|shut down)\b", t) or
+            re.search(r"\b(turn|switch|shut|power)\s+(?:the\s+)?(?:tv|television)\s+(?:on|off)\b", t)
+        )
+        if is_power and (force_tv or "tv" in t or "television" in t):
+            try:
+                return home_assistant_tool.handle_home_intent(transcript)
+            except home_assistant_tool.HomeError as e:
+                return str(e)
+
     # --- power on: Wake-on-LAN, needs no live connection ---
     _power_on = (
         re.search(r"\b(turn on|power on|switch on|wake)\b", t) or
@@ -1824,6 +2311,11 @@ def route_command(transcript: str) -> str | None:
         if spoken is not None:
             return spoken
 
+    if movie_tool:
+        spoken = movie_tool.handle_movie_intent(transcript)
+        if spoken is not None:
+            return spoken
+
     t = transcript.lower().strip().rstrip(".!?")
 
     # --- Personality switching ---
@@ -1908,8 +2400,9 @@ def route_command(transcript: str) -> str | None:
             if re.search(r"\byoutube\b", clean_target, re.I):
                 webbrowser.open("https://www.youtube.com")
                 return "Opening YouTube."
-            open_app(clean_target)
-            return f"Opening {clean_target}."
+            if open_app(clean_target):
+                return f"Opening {clean_target}."
+            return f"I couldn't find an app called '{clean_target}' on this machine."
         if intent == "run":
             # "run X on youtube" → open in Mac browser
             if youtube_tool and "youtube" in text.lower():
@@ -1918,8 +2411,9 @@ def route_command(transcript: str) -> str | None:
                     return youtube_tool.play_video(yt_query)
                 except youtube_tool.YouTubeError as e:
                     return str(e)
-            open_app(target)
-            return f"Opening {target}."
+            if open_app(target):
+                return f"Opening {target}."
+            return f"I couldn't find an app called '{target}' on this machine."
         if intent == "play":
             # YouTube on TV: "play X on youtube" → launch YouTube app on TV
             if youtube_tool and "youtube" in text.lower():
@@ -2078,6 +2572,9 @@ def check_config() -> None:
         missing.append("GROQ_API_KEY (required for BRAIN=groq)")
     if BRAIN == "claude" and not ANTHROPIC_API_KEY:
         missing.append("ANTHROPIC_API_KEY (required for BRAIN=claude)")
+    if BRAIN == "claude_cli" and not shutil.which(CLAUDE_CLI_BIN):
+        missing.append(f"`{CLAUDE_CLI_BIN}` CLI on PATH (required for BRAIN=claude_cli; "
+                       "install Claude Code and run `claude` once to log in)")
     if BRAIN == "gemini" and not GEMINI_API_KEY:
         missing.append("GEMINI_API_KEY (required for BRAIN=gemini)")
     if VOICE == "elevenlabs" and not ELEVENLABS_API_KEY:
